@@ -7,6 +7,7 @@ import com.mindisle.app.data.model.Role
 import com.mindisle.app.data.model.Skill
 import com.mindisle.app.data.model.StreamEvent
 import com.mindisle.app.data.repo.ChatRepository
+import com.mindisle.app.util.ChatImporter
 import com.mindisle.app.util.Tokens
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -80,6 +81,7 @@ class ChatViewModel(
         skills: List<Skill>,
         streaming: Boolean,
         onTitleMayChange: () -> Unit,
+        sourceLabel: String = "",
     ) {
         if (text.isBlank() || _streaming.value) return
         viewModelScope.launch {
@@ -92,6 +94,7 @@ class ChatViewModel(
                 role = "user",
                 content = text.trim(),
                 createdAt = now,
+                sourceLabel = sourceLabel,
             )
             // 只写库，UI 由 DB Flow 驱动，避免同一条消息被追加两次
             repo.addMessage(userMsg)
@@ -254,6 +257,41 @@ class ChatViewModel(
     fun editMessage(id: String, newContent: String) {
         viewModelScope.launch { repo.editMessage(id, newContent) }
     }
+
+    /**
+     * 把外部文档解析出的消息追加到当前会话。
+     * 无论成功失败都会回调 onDone（失败时为 0），避免 UI 卡在 loading 态。
+     */
+    fun appendFromText(
+        raw: String,
+        modelLabel: String,
+        sourceLabel: String,
+        onDone: (Int) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val parsed = withContextIO { ChatImporter.parseForAppend(raw) }
+            if (parsed.isFailure) {
+                val e = parsed.exceptionOrNull()
+                _error.value = "导入失败：${e?.message ?: "解析失败"}"
+                onDone(0)
+                return@launch
+            }
+            val result = parsed.getOrThrow()
+            val label = if (result.title.isNotBlank()) {
+                "$sourceLabel · ${result.title}"
+            } else sourceLabel
+            val n = repo.appendMessages(convId, result.pairs, modelLabel, label)
+            if (n == 0) {
+                _error.value = "没有追加任何消息"
+                onDone(0)
+                return@launch
+            }
+            onDone(n)
+        }
+    }
+
+    private suspend fun <T> withContextIO(block: () -> T): T =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { block() }
 
     fun deleteMessage(id: String) {
         viewModelScope.launch { repo.deleteMessage(id) }

@@ -1,6 +1,8 @@
 package com.mindisle.app.ui.screens
 
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -126,16 +129,37 @@ fun ChatScreen(
     val skills = root.skills.filter { it.id in skillIds }
 
     var input by remember { mutableStateOf("") }
+    // 导入到输入框的内容，发送时把来源标签带到消息上
+    var pendingSourceLabel by remember { mutableStateOf("") }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showTitleMenu by remember { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var editText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var showModelPicker by remember { mutableStateOf(false) }
+    var showImportSheet by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+
+    // 导出为 .md 文件：先记下待写内容，再弹出系统文件选择器
+    var pendingExport by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        if (uri != null) {
+            pendingExport?.let { (_, text) ->
+                val ok = writeMarkdownFile(context, uri, text)
+                vm.showToast(if (ok) "已导出 Markdown 文件" else "写入失败")
+            }
+        }
+        pendingExport = null
+    }
+    fun startExport(request: Pair<String, String>) {
+        pendingExport = request
+        exportLauncher.launch(request.first)
+    }
 
     // 自动滚动到底：流式时用瞬时滚动避免逐字动画卡顿
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
@@ -365,7 +389,9 @@ fun ChatScreen(
                                 val text = input.trim()
                                 if (text.isNotEmpty()) {
                                     input = ""
-                                    chatVm.send(text, role, skills, root.settings.streaming) { }
+                                    val label = pendingSourceLabel
+                                    pendingSourceLabel = ""
+                                    chatVm.send(text, role, skills, root.settings.streaming, { }, label)
                                 }
                             }
                         },
@@ -397,13 +423,18 @@ fun ChatScreen(
             onClick = { showTitleMenu = false; showSettingsSheet = true },
         )
         DropdownMenuItem(
-            text = { Text("导出为 Markdown") },
+            text = { Text("导入文档内容") },
+            onClick = { showTitleMenu = false; showImportSheet = true },
+        )
+        DropdownMenuItem(
+            text = { Text("导出为 Markdown 文件") },
             onClick = {
                 showTitleMenu = false
-                exportMarkdown(conv, messages) { text ->
-                    clipboard.setText(AnnotatedString(text))
-                    vm.showToast("已复制 Markdown 到剪贴板")
-                }
+                val text = exportMarkdown(conv, messages)
+                val name = (conv?.title ?: "对话")
+                    .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                    .take(60) + ".md"
+                startExport(name to text)
             },
         )
         DropdownMenuItem(
@@ -446,6 +477,22 @@ fun ChatScreen(
                 vm.updateConversationSkills(convId, cur)
             },
             onOpenSettings = { showSettingsSheet = false; onOpenSettings() },
+        )
+    }
+
+    // ---------------------------------------------------------- 导入文档内容
+    if (showImportSheet) {
+        ImportToChatSheet(
+            onDismiss = { showImportSheet = false },
+            onAppend = { raw, sourceLabel, done ->
+                done()
+                // 不重复入库：把原文放进输入框，用户可直接追加问题后发送
+                input = if (input.isBlank()) raw
+                        else input.trimEnd() + "\n\n" + raw
+                pendingSourceLabel = sourceLabel
+                showImportSheet = false
+                vm.showToast("内容已放入输入框，补充问题后即可发送")
+            },
         )
     }
 
@@ -616,6 +663,31 @@ private fun MessageBubble(
                         color = ext.onAiBubble,
                         baseSize = 15,
                     )
+                }
+                if (m.sourceLabel.isNotBlank()) {
+                    Spacer(Modifier.height(7.dp))
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Description, null,
+                            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
+                            modifier = Modifier.size(11.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            m.sourceLabel,
+                            fontSize = 9.5.sp,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 220.dp),
+                        )
+                    }
                 }
                 if (m.edited) {
                     Spacer(Modifier.height(4.dp))
@@ -803,13 +875,258 @@ private fun SmallButton(text: String, onClick: () -> Unit) {
     }
 }
 
+/** 根据文件名推断导入来源标签，如「聊天记录.json · JSON」 */
+private fun importSourceLabel(name: String?, raw: String): String {
+    if (name.isNullOrBlank()) {
+        return if (raw.trimStart().startsWith("{") || raw.trimStart().startsWith("[")) "粘贴内容 · JSON" else "粘贴内容 · 文本"
+    }
+    val clean = name.substringAfterLast('/').substringBefore('?')
+    val ext = clean.substringAfterLast('.', "").lowercase()
+    val fmt = when (ext) {
+        "json" -> "JSON"
+        "md", "markdown" -> "Markdown"
+        "txt" -> "文本"
+        "csv" -> "CSV"
+        "log" -> "日志"
+        else -> if (ext.isBlank()) "文件" else ext.uppercase()
+    }
+    return "$clean · $fmt"
+}
+
+// ------------------------------------------------------------------ 导入文档到当前对话
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun ImportToChatSheet(
+    onDismiss: () -> Unit,
+    onAppend: (String, String, () -> Unit) -> Unit,
+) {
+    val ext = LocalExtendedColors.current
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var raw by remember { mutableStateOf("") }
+    var fileName by remember { mutableStateOf<String?>(null) }
+    var working by remember { mutableStateOf(false) }
+    var hint by remember { mutableStateOf<String?>(null) }
+
+    val picker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val text = context.contentResolver.openInputStream(uri)?.use {
+                it.readBytes().toString(Charsets.UTF_8)
+            }.orEmpty()
+            if (text.isBlank()) {
+                hint = "文件为空或无法读取（仅支持 UTF-8 文本）"
+            } else {
+                raw = text
+                fileName = uri.lastPathSegment?.substringAfterLast('/')
+                hint = null
+            }
+        }.onFailure {
+            hint = "读取失败：${it.message}"
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 34.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(ext.muted.copy(alpha = 0.35f))
+            )
+        },
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+                .imePadding()
+        ) {
+            Text(
+                "导入文档内容",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(5.dp))
+            Text(
+                "内容会放进输入框，你可在后面补充问题，发送后 AI 即可基于它回复",
+                fontSize = 11.5.sp,
+                color = ext.muted,
+            )
+
+            Spacer(Modifier.height(14.dp))
+
+            // 支持格式说明
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.06f))
+                    .padding(11.dp)
+            ) {
+                Text(
+                    "可用格式",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(Modifier.height(5.dp))
+                listOf(
+                    "「我：」/「AI：」逐行标记的纯文本",
+                    "通用 JSON：{\"messages\":[{\"role\":\"user\",\"content\":\"…\"}]}",
+                    "ChatGPT 导出的 conversations.json",
+                    "无格式的整段文档 → 作为一条消息导入",
+                ).forEach { t ->
+                    Text("· $t", fontSize = 10.5.sp, color = ext.muted, lineHeight = 16.sp)
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.1f))
+                        .clickable {
+                            picker.launch(
+                                arrayOf("application/json", "text/plain", "text/markdown", "*/*")
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "选择文件",
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(ext.surfaceElevated)
+                        .clickable { hint = "在下方输入框长按即可粘贴" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("或粘贴文本", fontSize = 12.5.sp, color = ext.muted)
+                }
+            }
+
+            if (fileName != null) {
+                Spacer(Modifier.height(7.dp))
+                Text(
+                    "已载入：$fileName",
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ext.surfaceElevated)
+                    .padding(12.dp)
+            ) {
+                if (raw.isEmpty()) {
+                    Text(
+                        "我：最近有点累\nAI：听起来是工作的事？\n\n或直接粘贴一整段文档",
+                        fontSize = 11.5.sp,
+                        color = ext.muted.copy(alpha = 0.45f),
+                        lineHeight = 18.sp,
+                    )
+                }
+                BasicTextField(
+                    value = raw,
+                    onValueChange = { raw = it; hint = null },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                    ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 300.dp),
+                )
+            }
+
+            Row(
+                Modifier.fillMaxWidth().padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (raw.isEmpty()) "" else "${raw.length} 字符",
+                    fontSize = 10.5.sp,
+                    color = ext.muted.copy(alpha = 0.7f),
+                    modifier = Modifier.weight(1f),
+                )
+                if (raw.isNotEmpty()) {
+                    Text(
+                        "清空",
+                        fontSize = 11.sp,
+                        color = ext.muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { raw = ""; fileName = null }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            hint?.let {
+                Spacer(Modifier.height(4.dp))
+                Text(it, fontSize = 11.sp, color = ext.danger, lineHeight = 16.sp)
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (raw.isNotBlank() && !working) MaterialTheme.colorScheme.primary
+                        else ext.muted.copy(alpha = 0.18f)
+                    )
+                    .clickable(enabled = raw.isNotBlank() && !working) {
+                        working = true
+                        onAppend(raw, importSourceLabel(fileName, raw)) { working = false }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    if (working) "正在处理…" else "放入输入框",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (raw.isNotBlank()) MaterialTheme.colorScheme.onPrimary else ext.muted,
+                )
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 导出
 
 private fun exportMarkdown(
     conv: ConversationEntity?,
     messages: List<MessageEntity>,
-    onReady: (String) -> Unit,
-) {
+): String {
     val sb = StringBuilder()
     sb.appendLine("# ${conv?.title ?: "对话"}")
     sb.appendLine()
@@ -825,8 +1142,24 @@ private fun exportMarkdown(
         sb.appendLine(m.content)
         sb.appendLine()
     }
-    onReady(sb.toString())
+    return sb.toString()
 }
+
+/**
+ * 把 Markdown 文本写入系统文件选择器指定的位置。
+ * 返回是否成功写入。
+ */
+private fun writeMarkdownFile(
+    context: android.content.Context,
+    uri: android.net.Uri,
+    text: String,
+): Boolean = runCatching {
+    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+        out.write(text.toByteArray(Charsets.UTF_8))
+        out.flush()
+    } ?: return false
+    true
+}.getOrDefault(false)
 
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)

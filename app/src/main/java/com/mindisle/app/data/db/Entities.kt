@@ -44,4 +44,6 @@ data class MessageEntity(
     val errorMessage: String = "",
     /** 被用户手动编辑过 */
     val edited: Boolean = false,
+    /** 导入内容的来源标签，如「聊天记录.json · JSON」 */
+    val sourceLabel: String = "",
 )

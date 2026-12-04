@@ -71,6 +71,11 @@ import com.mindisle.app.util.Tokens
 import com.mindisle.app.vm.AppViewModel
 import kotlinx.coroutines.launch
 
+/** 模型参数默认值：上下文 1M / 最大输出 64K / 温度 0.8 */
+private const val DEFAULT_CONTEXT_WINDOW = 1_000_000
+private const val DEFAULT_MAX_OUTPUT = 65_536
+private const val DEFAULT_TEMPERATURE = 0.8f
+
 private data class ModelRow(
     val modelId: String,
     val displayName: String,
@@ -404,9 +409,9 @@ fun ProviderEditScreen(
                                     modelId = "",
                                     displayName = "",
                                     selected = true,
-                                    contextWindow = 128_000,
-                                    maxOutput = 4096,
-                                    temperature = 0.8f,
+                                    contextWindow = DEFAULT_CONTEXT_WINDOW,
+                                    maxOutput = DEFAULT_MAX_OUTPUT,
+                                    temperature = DEFAULT_TEMPERATURE,
                                     exists = false,
                                 )
                             )
@@ -447,8 +452,8 @@ fun ProviderEditScreen(
                             displayName = if (prev != null) prev.displayName else if (disp != id) disp else "",
                             selected = true,
                             contextWindow = prev?.contextWindow ?: guessWindow(id),
-                            maxOutput = prev?.maxOutput ?: 4096,
-                            temperature = prev?.temperature ?: 0.8f,
+                            maxOutput = prev?.maxOutput ?: DEFAULT_MAX_OUTPUT,
+                            temperature = prev?.temperature ?: DEFAULT_TEMPERATURE,
                             exists = prev != null,
                         )
                     )
@@ -872,7 +877,7 @@ private fun ModelDetailSheet(
                         ctxText = it.filter { c -> c.isDigit() }
                         ctxText.toIntOrNull()?.let { v -> contextWindow = v.coerceAtLeast(1000) }
                     },
-                    placeholder = "128000",
+                    placeholder = "1000000",
                     keyboardType = KeyboardType.Number,
                 )
                 HairlineDivider()
@@ -883,7 +888,7 @@ private fun ModelDetailSheet(
                         outText = it.filter { c -> c.isDigit() }
                         outText.toIntOrNull()?.let { v -> maxOutput = v.coerceAtLeast(64) }
                     },
-                    placeholder = "4096",
+                    placeholder = "65536",
                     keyboardType = KeyboardType.Number,
                 )
             }
@@ -899,6 +904,37 @@ private fun ModelDetailSheet(
                     fontWeight = FontWeight.SemiBold,
                 )
             }
+            Spacer(Modifier.height(8.dp))
+            // 温度预设：点击一键填入
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                listOf(
+                    0.3f to "严谨代码",
+                    0.7f to "日常聊天",
+                    0.8f to "默认",
+                    1.1f to "角色扮演",
+                    1.3f to "创意写作",
+                ).forEach { (v, label) ->
+                    val on = kotlin.math.abs(temperature - v) < 0.01f
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (on) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                else ext.surfaceElevated
+                            )
+                            .clickable { temperature = v }
+                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 11.sp,
+                            color = if (on) MaterialTheme.colorScheme.primary else ext.muted,
+                            fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
             Slider(
                 value = temperature,
                 onValueChange = { temperature = it },
@@ -1013,6 +1049,6 @@ private fun guessWindow(modelId: String): Int {
         "llama" in id && "3.1" in id -> 128_000
         "mistral" in id -> 32_000
         "yi-" in id -> 200_000
-        else -> 128_000
+        else -> DEFAULT_CONTEXT_WINDOW
     }
 }

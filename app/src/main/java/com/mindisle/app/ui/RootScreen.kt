@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -92,6 +93,9 @@ fun RootScreen(vm: AppViewModel) {
 
     fun push(s: Screen) { stack.add(s) }
     fun pop() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
+
+    // 系统返回键：栈深 > 1 时逐层回退，栈底（Tabs）时交回系统 → 退出 App
+    BackHandler(enabled = stack.size > 1) { pop() }
 
     LaunchedEffect(toast) {
         toast?.let {

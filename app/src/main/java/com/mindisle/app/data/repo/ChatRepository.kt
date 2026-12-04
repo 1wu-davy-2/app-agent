@@ -139,6 +139,50 @@ class ChatRepository(
         msgDao.upsertAll(msgs)
     }
 
+    /**
+     * 把一批消息追加到已有会话末尾。
+     * createdAt 从会话最后一条消息之后开始递增，保证排序正确。
+     */
+    suspend fun appendMessages(
+        convId: String,
+        pairs: List<Pair<String, String>>,
+        modelLabel: String,
+        sourceLabel: String = "",
+    ): Int {
+        if (pairs.isEmpty()) return 0
+        val conv = convDao.byId(convId) ?: return 0
+        val existing = msgDao.listByConversation(convId)
+        var t = (existing.maxOfOrNull { it.createdAt } ?: conv.createdAt) + 1000
+
+        val newMsgs = pairs.map { (r, c) ->
+            MessageEntity(
+                id = UUID.randomUUID().toString(),
+                conversationId = convId,
+                role = r,
+                content = c,
+                createdAt = t,
+                modelLabel = modelLabel,
+                sourceLabel = sourceLabel,
+            ).also { t += 1000 }
+        }
+        msgDao.upsertAll(newMsgs)
+
+        val total = existing.size + newMsgs.size
+        convDao.update(
+            conv.copy(
+                messageCount = total,
+                lastPreview = pairs.last().second.replace("\n", " ").take(80),
+                updatedAt = System.currentTimeMillis(),
+                // 仍是默认标题时，用导入内容的第一条生成标题
+                title = if (conv.title == "新的对话") {
+                    pairs.first().second.replace("\n", " ").trim().take(24)
+                        .ifBlank { "新的对话" }
+                } else conv.title,
+            )
+        )
+        return newMsgs.size
+    }
+
     // ------------------------------------------------------------ 组装请求
 
     suspend fun buildRequest(
