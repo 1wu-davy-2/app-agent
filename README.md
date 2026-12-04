@@ -43,3 +43,4 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 - minSdk 26（Android 8.0）
 - targetSdk 35
 - 优先适配小米澎湃 OS / HyperOS
+
