@@ -1,4 +1,4 @@
-name: Build Debug APK
+name: Build & Release Debug APK
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -24,8 +27,6 @@ jobs:
 
       - name: Install Android SDK packages
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER=$(find "$ANDROID_HOME" -name sdkmanager -type f 2>/dev/null | head -1)
@@ -43,14 +44,51 @@ jobs:
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Prepare artifact
+        id: prep
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/debug/app-debug.apk "out/MindIsle-debug-${{ github.run_number }}.apk"
+          APK="out/MindIsle-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          SIZE=$(du -h "$APK" | cut -f1)
+          echo "size=$SIZE" >> $GITHUB_OUTPUT
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -1)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Built $APK ($SIZE, v$VERSION)"
           ls -lh out/
 
-      - name: Upload APK
+      - name: Upload artifact
         uses: actions/upload-artifact@v5
         with:
           name: MindIsle-debug-apk
           path: out/*.apk
           retention-days: 90
+
+      # 仅 main 分支推送时发布到 Releases（PR 不发）
+      - name: Publish to Releases
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.prep.outputs.version }}-build.${{ github.run_number }}
+          name: 心屿 v${{ steps.prep.outputs.version }} (build ${{ github.run_number }})
+          body: |
+            ## 心屿 MindIsle · Debug 构建
+
+            **版本**：v${{ steps.prep.outputs.version }}
+            **构建号**：#${{ github.run_number }}
+            **提交**：${{ github.sha }}
+
+            ### 安装
+            下载 `MindIsle-debug.apk` 直接安装（需允许「安装未知来源应用」）。
+
+            ### 说明
+            - 自带 debug 签名，可直接覆盖安装升级
+            - 首次使用请到「设置 → 服务商与模型」填入 Base URL 与 API Key
+            - 数据全部存于本机，API Key 由系统 Keystore 加密
+
+            > 本构建由 GitHub Actions 自动生成，非正式发布版本。
+          files: out/*.apk
+          draft: false
+          prerelease: true
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

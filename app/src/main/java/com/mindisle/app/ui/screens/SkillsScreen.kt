@@ -55,7 +55,7 @@ import com.mindisle.app.vm.AppViewModel
 @Composable
 fun SkillsScreen(
     vm: AppViewModel,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)? = null,
     onEdit: (String?) -> Unit,
 ) {
     val ext = LocalExtendedColors.current
@@ -69,7 +69,7 @@ fun SkillsScreen(
     val enabledCount = root.skills.count { it.enabled }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        TopBar("技能", onBack, trailing = {
+        TopBar("技能", onBack, large = onBack == null, trailing = {
             Icon(
                 Icons.Rounded.Add, "新建",
                 tint = MaterialTheme.colorScheme.primary,

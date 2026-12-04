@@ -48,7 +48,7 @@ import com.mindisle.app.vm.AppViewModel
 @Composable
 fun RolesScreen(
     vm: AppViewModel,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)? = null,
     onEdit: (String?) -> Unit,
 ) {
     val ext = LocalExtendedColors.current
@@ -56,7 +56,7 @@ fun RolesScreen(
     var deleteTarget by remember { mutableStateOf<Role?>(null) }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        TopBar("角色", onBack, trailing = {
+        TopBar("角色", onBack, large = onBack == null, trailing = {
             Icon(
                 Icons.Rounded.Add, "新建",
                 tint = MaterialTheme.colorScheme.primary,

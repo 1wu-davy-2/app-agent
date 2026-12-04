@@ -8,9 +8,29 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
@@ -19,11 +39,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mindisle.app.ui.screens.ChatScreen
 import com.mindisle.app.ui.screens.HomeScreen
@@ -35,34 +62,36 @@ import com.mindisle.app.ui.screens.RolesScreen
 import com.mindisle.app.ui.screens.SettingsScreen
 import com.mindisle.app.ui.screens.SkillEditScreen
 import com.mindisle.app.ui.screens.SkillsScreen
+import com.mindisle.app.ui.theme.LocalExtendedColors
 import com.mindisle.app.vm.AppViewModel
 
 sealed interface Screen {
-    data object Home : Screen
+    /** 带底部导航的主容器 */
+    data object Tabs : Screen
     data class Chat(val convId: String) : Screen
-    data object Settings : Screen
     data object Providers : Screen
     data class ProviderEdit(val providerId: String?) : Screen
-    data object Roles : Screen
     data class RoleEdit(val roleId: String?) : Screen
-    data object Skills : Screen
     data class SkillEdit(val skillId: String?) : Screen
     data object Import : Screen
 }
 
+private enum class Tab(val label: String, val on: ImageVector, val off: ImageVector) {
+    CHATS("对话", Icons.Rounded.ChatBubble, Icons.Outlined.ChatBubbleOutline),
+    ROLES("角色", Icons.Rounded.Person, Icons.Outlined.PersonOutline),
+    SKILLS("技能", Icons.Rounded.AutoAwesome, Icons.Rounded.AutoAwesome),
+    SETTINGS("设置", Icons.Rounded.Settings, Icons.Outlined.Settings),
+}
+
 @Composable
 fun RootScreen(vm: AppViewModel) {
-    val stack = remember { mutableStateListOf<Screen>(Screen.Home) }
+    val stack = remember { mutableStateListOf<Screen>(Screen.Tabs) }
     val current = stack.last()
     val toast by vm.toast.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
     fun push(s: Screen) { stack.add(s) }
     fun pop() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
-    fun popTo(s: Screen) {
-        val idx = stack.indexOfLast { it == s }
-        if (idx >= 0) while (stack.lastIndex > idx) stack.removeAt(stack.lastIndex)
-    }
 
     LaunchedEffect(toast) {
         toast?.let {
@@ -84,24 +113,19 @@ fun RootScreen(vm: AppViewModel) {
             label = "nav",
         ) { screen ->
             when (screen) {
-                is Screen.Home -> HomeScreen(
+                is Screen.Tabs -> TabsScreen(
                     vm = vm,
                     onOpenChat = { push(Screen.Chat(it)) },
-                    onOpenSettings = { push(Screen.Settings) },
+                    onOpenProviders = { push(Screen.Providers) },
+                    onOpenImport = { push(Screen.Import) },
+                    onEditRole = { push(Screen.RoleEdit(it)) },
+                    onEditSkill = { push(Screen.SkillEdit(it)) },
                 )
                 is Screen.Chat -> ChatScreen(
                     vm = vm,
                     convId = screen.convId,
                     onBack = { pop() },
-                    onOpenSettings = { push(Screen.Settings) },
-                )
-                is Screen.Settings -> SettingsScreen(
-                    vm = vm,
-                    onBack = { pop() },
-                    onOpenProviders = { push(Screen.Providers) },
-                    onOpenRoles = { push(Screen.Roles) },
-                    onOpenSkills = { push(Screen.Skills) },
-                    onOpenImport = { push(Screen.Import) },
+                    onOpenSettings = { push(Screen.Providers) },
                 )
                 is Screen.Providers -> ProvidersScreen(
                     vm = vm,
@@ -113,20 +137,10 @@ fun RootScreen(vm: AppViewModel) {
                     providerId = screen.providerId,
                     onBack = { pop() },
                 )
-                is Screen.Roles -> RolesScreen(
-                    vm = vm,
-                    onBack = { pop() },
-                    onEdit = { push(Screen.RoleEdit(it)) },
-                )
                 is Screen.RoleEdit -> RoleEditScreen(
                     vm = vm,
                     roleId = screen.roleId,
                     onBack = { pop() },
-                )
-                is Screen.Skills -> SkillsScreen(
-                    vm = vm,
-                    onBack = { pop() },
-                    onEdit = { push(Screen.SkillEdit(it)) },
                 )
                 is Screen.SkillEdit -> SkillEditScreen(
                     vm = vm,
@@ -137,7 +151,7 @@ fun RootScreen(vm: AppViewModel) {
                     vm = vm,
                     onBack = { pop() },
                     onImported = { cid ->
-                        popTo(Screen.Home)
+                        while (stack.size > 1) stack.removeAt(stack.lastIndex)
                         push(Screen.Chat(cid))
                     },
                 )
@@ -146,7 +160,9 @@ fun RootScreen(vm: AppViewModel) {
 
         SnackbarHost(
             hostState = snackbar,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 88.dp, start = 16.dp, end = 16.dp),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = if (current is Screen.Tabs) 108.dp else 40.dp, start = 16.dp, end = 16.dp),
         ) { data ->
             Snackbar(
                 snackbarData = data,
@@ -154,6 +170,117 @@ fun RootScreen(vm: AppViewModel) {
                 contentColor = MaterialTheme.colorScheme.onSurface,
                 shape = MaterialTheme.shapes.medium,
             )
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Tab 容器
+
+@Composable
+private fun TabsScreen(
+    vm: AppViewModel,
+    onOpenChat: (String) -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenImport: () -> Unit,
+    onEditRole: (String?) -> Unit,
+    onEditSkill: (String?) -> Unit,
+) {
+    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    val tab = Tab.entries[tabIndex]
+
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f)) {
+            when (tab) {
+                Tab.CHATS -> HomeScreen(
+                    vm = vm,
+                    onOpenChat = onOpenChat,
+                    onOpenSettings = onOpenProviders,
+                )
+                Tab.ROLES -> RolesScreen(
+                    vm = vm,
+                    onBack = null,
+                    onEdit = onEditRole,
+                )
+                Tab.SKILLS -> SkillsScreen(
+                    vm = vm,
+                    onBack = null,
+                    onEdit = onEditSkill,
+                )
+                Tab.SETTINGS -> SettingsScreen(
+                    vm = vm,
+                    onBack = null,
+                    onOpenProviders = onOpenProviders,
+                    onOpenRoles = { tabIndex = Tab.ROLES.ordinal },
+                    onOpenSkills = { tabIndex = Tab.SKILLS.ordinal },
+                    onOpenImport = onOpenImport,
+                )
+            }
+        }
+        BottomBar(
+            selected = tabIndex,
+            onSelect = { tabIndex = it },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ 底栏
+
+@Composable
+fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
+    val ext = LocalExtendedColors.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+    ) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(ext.hairline))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .height(58.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Tab.entries.forEachIndexed { idx, t ->
+                val on = idx == selected
+                val tint = if (on) MaterialTheme.colorScheme.primary else ext.muted
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { onSelect(idx) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .size(width = 46.dp, height = 26.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(
+                                if (on) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                else androidx.compose.ui.graphics.Color.Transparent
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (on) t.on else t.off,
+                            contentDescription = t.label,
+                            tint = tint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        t.label,
+                        fontSize = 10.sp,
+                        color = tint,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                }
+            }
         }
     }
 }

@@ -119,14 +119,7 @@ fun HomeScreen(
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
-                    buildString {
-                        append(if (convs.isEmpty()) "还没有对话" else "${convs.size} 段对话")
-                        val p = root.providers.firstOrNull()
-                        if (p != null) {
-                            val m = p.models.firstOrNull()
-                            if (m != null) append(" · ${m.label}")
-                        }
-                    },
+                    if (convs.isEmpty()) "还没有对话" else "${convs.size} 段对话",
                     style = MaterialTheme.typography.bodySmall,
                     color = ext.muted,
                 )
@@ -137,15 +130,6 @@ fun HomeScreen(
                 modifier = Modifier
                     .clip(CircleShape)
                     .clickable { searching = !searching; if (!searching) query = "" }
-                    .padding(9.dp)
-                    .size(21.dp),
-            )
-            Icon(
-                Icons.Rounded.Settings, "设置",
-                tint = ext.muted,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable { onOpenSettings() }
                     .padding(9.dp)
                     .size(21.dp),
             )
@@ -202,7 +186,7 @@ fun HomeScreen(
                 )
             } else {
                 LazyColumn(
-                    contentPadding = PaddingValues(bottom = 110.dp),
+                    contentPadding = PaddingValues(bottom = 96.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     if (pinned.isNotEmpty()) {
@@ -236,7 +220,7 @@ fun HomeScreen(
                 onClick = { showRolePicker = true },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 20.dp, bottom = 28.dp),
+                    .padding(end = 20.dp, bottom = 18.dp),
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = RoundedCornerShape(18.dp),

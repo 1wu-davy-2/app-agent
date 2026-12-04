@@ -56,7 +56,7 @@ import com.mindisle.app.vm.AppViewModel
 @Composable
 fun SettingsScreen(
     vm: AppViewModel,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)? = null,
     onOpenProviders: () -> Unit,
     onOpenRoles: () -> Unit,
     onOpenSkills: () -> Unit,
@@ -67,7 +67,7 @@ fun SettingsScreen(
     val s = root.settings
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        TopBar("设置", onBack)
+        TopBar("设置", onBack, large = onBack == null)
 
         LazyColumn(
             Modifier.fillMaxSize(),
@@ -294,32 +294,45 @@ fun SettingsScreen(
 }
 
 @Composable
-fun TopBar(title: String, onBack: () -> Unit, trailing: @Composable (() -> Unit)? = null) {
+fun TopBar(
+    title: String,
+    onBack: (() -> Unit)? = null,
+    trailing: @Composable (() -> Unit)? = null,
+    large: Boolean = false,
+) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 6.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+            .padding(
+                start = if (onBack == null) 22.dp else 6.dp,
+                end = 12.dp,
+                top = if (large) 14.dp else 8.dp,
+                bottom = 8.dp
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            Icons.AutoMirrored.Rounded.ArrowBack, "返回",
-            tint = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable { onBack() }
-                .padding(10.dp)
-                .size(21.dp),
-        )
-        Spacer(Modifier.width(6.dp))
+        if (onBack != null) {
+            Icon(
+                Icons.AutoMirrored.Rounded.ArrowBack, "返回",
+                tint = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable { onBack() }
+                    .padding(10.dp)
+                    .size(21.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+        }
         Text(
             title,
-            style = MaterialTheme.typography.headlineSmall,
+            style = if (large) MaterialTheme.typography.displaySmall
+            else MaterialTheme.typography.headlineSmall,
             color = MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.weight(1f),
         )
         trailing?.invoke()
     }
-    HairlineDivider()
+    if (!large) HairlineDivider()
 }
 
 @Composable
