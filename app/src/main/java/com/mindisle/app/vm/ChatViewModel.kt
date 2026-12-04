@@ -3,7 +3,6 @@ package com.mindisle.app.vm
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mindisle.app.data.db.MessageEntity
-import com.mindisle.app.data.model.ChatTurn
 import com.mindisle.app.data.model.Role
 import com.mindisle.app.data.model.Skill
 import com.mindisle.app.data.model.StreamEvent
@@ -39,20 +38,40 @@ class ChatViewModel(
 
     private var job: Job? = null
 
+    /** 本地尚未落库的流式消息（占位/增量），优先级高于数据库 */
+    private var localStreaming: MessageEntity? = null
+
     init {
         viewModelScope.launch {
-            repo.messages(convId).collect { list ->
-                // 保留尚未落库的本地流式消息，避免被数据库旧值覆盖导致气泡消失
-                val streamingIdNow = _streamingId.value
-                val local = _messages.value.firstOrNull { it.id == streamingIdNow }
-                _messages.value = if (local != null && list.none { it.id == local.id }) {
-                    list + local
-                } else {
-                    list
-                }
-                _usage.value = list.sumOf { Tokens.estimate(it.content) }
+            repo.messages(convId).collect { dbList ->
+                publish(dbList)
+                _usage.value = dbList.sumOf { Tokens.estimate(it.content) }
             }
         }
+    }
+
+    /**
+     * 统一发布：数据库列表 + 本地流式消息，按 id 去重并按时间排序。
+     * 必须保证 id 唯一，否则 LazyColumn 的 key 会冲突直接崩溃。
+     */
+    private fun publish(dbList: List<MessageEntity>) {
+        val local = localStreaming
+        val merged = if (local != null && dbList.none { it.id == local.id }) {
+            dbList + local
+        } else {
+            dbList
+        }
+        _messages.value = merged
+            .distinctBy { it.id }
+            .sortedWith(compareBy({ it.createdAt }, { it.id }))
+    }
+
+    /** 仅更新本地流式消息，不写库 */
+    private fun updateLocal(msg: MessageEntity) {
+        localStreaming = msg
+        val cur = _messages.value
+        val base = if (cur.none { it.id == msg.id }) cur + msg else cur.map { if (it.id == msg.id) msg else it }
+        _messages.value = base.distinctBy { it.id }.sortedWith(compareBy({ it.createdAt }, { it.id }))
     }
 
     fun send(
@@ -74,6 +93,7 @@ class ChatViewModel(
                 content = text.trim(),
                 createdAt = now,
             )
+            // 只写库，UI 由 DB Flow 驱动，避免同一条消息被追加两次
             repo.addMessage(userMsg)
             onTitleMayChange()
 
@@ -86,12 +106,13 @@ class ChatViewModel(
                 createdAt = now + 1,
                 modelLabel = conv.modelLabel,
             )
-            _streamingId.value = assistantId
-            _messages.value = _messages.value + userMsg + placeholder
-            _streaming.value = true
-            _error.value = null
-
-            startStream(assistantId, conv.modelId, role, skills, streaming)
+            startStream(
+                assistantId = assistantId,
+                placeholder = placeholder,
+                role = role,
+                skills = skills,
+                createdAt = placeholder.createdAt,
+            )
         }
     }
 
@@ -104,52 +125,70 @@ class ChatViewModel(
         if (_streaming.value) return
         viewModelScope.launch {
             val target = _messages.value.firstOrNull { it.id == assistantMsgId } ?: return@launch
-            // 删除该条及之后
             repo.deleteMessagesAfter(convId, target.createdAt - 1)
             val conv = repo.conversationOnce(convId) ?: return@launch
-            _streamingId.value = assistantMsgId
-            _streaming.value = true
-            _error.value = null
-            startStream(assistantMsgId, conv.modelId, role, skills, streaming, reuseId = assistantMsgId, createdAt = target.createdAt)
+            startStream(
+                assistantId = assistantMsgId,
+                placeholder = target.copy(content = "", reasoning = "", failed = false, errorMessage = ""),
+                role = role,
+                skills = skills,
+                createdAt = target.createdAt,
+            )
         }
     }
 
     private fun startStream(
         assistantId: String,
-        modelId: String,
+        placeholder: MessageEntity,
         role: Role?,
         skills: List<Skill>,
-        useStreaming: Boolean,
-        reuseId: String? = null,
-        createdAt: Long = System.currentTimeMillis(),
+        createdAt: Long,
     ) {
+        job?.cancel()
+        _streamingId.value = assistantId
+        _streaming.value = true
+        _error.value = null
+        updateLocal(placeholder)
+
         job = viewModelScope.launch {
-            val conv = repo.conversationOnce(convId) ?: return@launch
-            val history = repo.messages(convId).first()
-            val req = repo.buildRequest(conv, history.filter { it.id != assistantId }, role, skills)
-                .getOrElse { e ->
-                    _error.value = e.message ?: "请求构建失败"
-                    _streaming.value = false
-                    _streamingId.value = null
-                    return@launch
-                }
+            val conv = repo.conversationOnce(convId) ?: run {
+                finishStream(assistantId, placeholder, false, "会话不存在")
+                return@launch
+            }
+
+            val history = repo.messages(convId).first().filter { it.id != assistantId }
+            val req = repo.buildRequest(conv, history, role, skills).getOrElse { e ->
+                val msg = e.message ?: "请求构建失败"
+                finishStream(assistantId, placeholder.copy(failed = true, errorMessage = msg), true, msg)
+                return@launch
+            }
 
             val sb = StringBuilder()
-            var reasoning = StringBuilder()
+            val rb = StringBuilder()
             var promptTok = 0
             var compTok = 0
             var failed = false
             var failMsg = ""
+            var lastFlush = 0L
 
             repo.stream(req).collect { ev ->
                 when (ev) {
                     is StreamEvent.Delta -> {
                         sb.append(ev.text)
-                        upsertLocal(assistantId, sb.toString(), reasoning.toString(), createdAt)
+                        // 节流：每 40ms 刷新一次 UI，避免逐字重组造成掉帧
+                        val t = System.currentTimeMillis()
+                        if (t - lastFlush > 40) {
+                            lastFlush = t
+                            updateLocal(
+                                placeholder.copy(
+                                    content = sb.toString(),
+                                    reasoning = rb.toString(),
+                                )
+                            )
+                        }
                     }
                     is StreamEvent.Reasoning -> {
-                        reasoning.append(ev.text)
-                        upsertLocal(assistantId, sb.toString(), reasoning.toString(), createdAt)
+                        rb.append(ev.text)
                     }
                     is StreamEvent.Usage -> {
                         promptTok = ev.promptTokens
@@ -163,72 +202,61 @@ class ChatViewModel(
                 }
             }
 
-            val finalText = sb.toString()
-            val finalMsg = MessageEntity(
-                id = assistantId,
-                conversationId = convId,
-                role = "assistant",
-                content = finalText,
-                reasoning = reasoning.toString(),
-                createdAt = createdAt,
-                modelLabel = conv.modelLabel,
+            val finalMsg = placeholder.copy(
+                content = sb.toString(),
+                reasoning = rb.toString(),
                 promptTokens = promptTok,
                 completionTokens = compTok,
                 failed = failed,
                 errorMessage = if (failed) failMsg else "",
             )
-            repo.updateMessage(finalMsg)
-            _messages.value = _messages.value.map { if (it.id == assistantId) finalMsg else it }
-            if (failed && finalText.isBlank()) {
-                _error.value = failMsg
-            }
-            _streaming.value = false
-            _streamingId.value = null
+            finishStream(assistantId, finalMsg, failed && finalMsg.content.isBlank(), failMsg)
         }
     }
 
-    private fun upsertLocal(id: String, content: String, reasoning: String, createdAt: Long) {
-        val cur = _messages.value
-        if (cur.none { it.id == id }) {
-            _messages.value = cur + MessageEntity(
-                id = id,
-                conversationId = convId,
-                role = "assistant",
-                content = content,
-                reasoning = reasoning,
-                createdAt = createdAt,
-            )
-            return
-        }
-        _messages.value = cur.map { m ->
-            if (m.id == id) m.copy(content = content, reasoning = reasoning) else m
-        }
+    /** 落库并清空本地流式态 */
+    private suspend fun finishStream(
+        assistantId: String,
+        msg: MessageEntity,
+        showError: Boolean,
+        errMsg: String,
+    ) {
+        runCatching { repo.updateMessage(msg) }
+        localStreaming = null
+        _messages.value = _messages.value
+            .map { if (it.id == assistantId) msg else it }
+            .distinctBy { it.id }
+            .sortedWith(compareBy({ it.createdAt }, { it.id }))
+        _streamingId.value = null
+        _streaming.value = false
+        if (showError && errMsg.isNotBlank()) _error.value = errMsg
     }
 
     fun stop() {
         job?.cancel()
         job = null
-        viewModelScope.launch {
-            val id = _streamingId.value ?: return@launch
-            val cur = _messages.value.firstOrNull { it.id == id }
-            if (cur != null) {
-                repo.updateMessage(cur)
+        val id = _streamingId.value
+        val cur = localStreaming
+        if (id != null && cur != null && cur.content.isNotBlank()) {
+            viewModelScope.launch {
+                runCatching { repo.updateMessage(cur) }
+                localStreaming = null
+                _streamingId.value = null
+                _streaming.value = false
             }
-            _streaming.value = false
+        } else {
+            localStreaming = null
             _streamingId.value = null
+            _streaming.value = false
         }
     }
 
     fun editMessage(id: String, newContent: String) {
-        viewModelScope.launch {
-            repo.editMessage(id, newContent)
-        }
+        viewModelScope.launch { repo.editMessage(id, newContent) }
     }
 
     fun deleteMessage(id: String) {
-        viewModelScope.launch {
-            repo.deleteMessage(id)
-        }
+        viewModelScope.launch { repo.deleteMessage(id) }
     }
 
     fun clearError() { _error.value = null }

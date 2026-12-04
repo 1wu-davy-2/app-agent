@@ -4,11 +4,35 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.runtime.getValue
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.mindisle.app.data.model.StoreRoot
 import com.mindisle.app.ui.RootScreen
 import com.mindisle.app.ui.theme.MindIsleTheme
+import com.mindisle.app.util.CrashLogger
 import com.mindisle.app.vm.AppViewModel
 
 class MainActivity : ComponentActivity() {
@@ -16,15 +40,51 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // 启动时读取上次崩溃日志（读取后即清除，只弹一次）
+        val lastCrash = CrashLogger.consume(this)
+
         setContent {
             val vm: AppViewModel = viewModel()
-            val root by vm.root.collectAsState()
+            val root by vm.root.collectAsState(initial = StoreRoot())
+            var showCrash by remember { mutableStateOf(lastCrash != null) }
+
             MindIsleTheme(
                 themeMode = root.settings.themeMode,
                 accent = root.settings.accent,
             ) {
-                RootScreen(vm)
+                Box(Modifier.fillMaxSize()) {
+                    RootScreen(vm)
+                    if (showCrash && lastCrash != null) {
+                        CrashDialog(text = lastCrash, onDismiss = { showCrash = false })
+                    }
+                }
             }
         }
     }
+}
+
+@Composable
+private fun CrashDialog(text: String, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("检测到上次闪退") },
+        text = {
+            SelectionContainer {
+                Text(
+                    text = text.take(4000),
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState())
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .padding(10.dp),
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    )
 }
