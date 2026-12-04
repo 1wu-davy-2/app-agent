@@ -64,6 +64,16 @@ jobs:
           retention-days: 90
 
       # 仅 main 分支推送时发布到 Releases（PR 不发）
+      # 把历史 pre-release 转正，保证 /releases/latest 永远可用
+      - name: Normalize previous releases
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for tag in $(gh release list --repo "$GITHUB_REPOSITORY" --json tagName,isPrerelease             --jq '.[] | select(.isPrerelease == true) | .tagName'); do
+            gh release edit "$tag" --prerelease=false --repo "$GITHUB_REPOSITORY" || true
+          done
+
       - name: Publish to Releases
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: softprops/action-gh-release@v2
@@ -85,10 +95,10 @@ jobs:
             - 首次使用请到「设置 → 服务商与模型」填入 Base URL 与 API Key
             - 数据全部存于本机，API Key 由系统 Keystore 加密
 
-            > 本构建由 GitHub Actions 自动生成，非正式发布版本。
+            > 本构建由 GitHub Actions 自动生成，使用 debug 签名，可覆盖安装升级。
           files: out/*.apk
           draft: false
-          prerelease: true
+          prerelease: false
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
