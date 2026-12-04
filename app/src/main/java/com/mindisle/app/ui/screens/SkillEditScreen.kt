@@ -151,16 +151,23 @@ fun SkillEditScreen(
                 }
                 BasicTextField(
                     value = prompt,
-                    onValueChange = { prompt = it },
+                    onValueChange = { prompt = it.take(500) },
                     textStyle = MaterialTheme.typography.bodyMedium.copy(
                         color = MaterialTheme.colorScheme.onSurface,
                         fontSize = 13.sp,
                         lineHeight = 21.sp,
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 500.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 560.dp),
                 )
             }
+            Spacer(Modifier.height(5.dp))
+            Text(
+                "${prompt.length} / 500 字",
+                fontSize = 10.5.sp,
+                color = if (prompt.length >= 500) MaterialTheme.colorScheme.primary else ext.muted.copy(alpha = 0.7f),
+                modifier = Modifier.align(Alignment.End),
+            )
 
             Spacer(Modifier.height(14.dp))
             Row(

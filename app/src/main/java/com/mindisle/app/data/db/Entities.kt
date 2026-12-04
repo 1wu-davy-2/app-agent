@@ -46,4 +46,6 @@ data class MessageEntity(
     val edited: Boolean = false,
     /** 导入内容的来源标签，如「聊天记录.json · JSON」 */
     val sourceLabel: String = "",
+    /** 本轮 AI 回复耗时（毫秒），用户消息与占位为 0 */
+    val durationMs: Long = 0,
 )

@@ -1,7 +1,12 @@
 package com.mindisle.app.util
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import com.mindisle.app.data.db.ConversationEntity
 import com.mindisle.app.data.db.MessageEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -9,6 +14,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.InputStreamReader
 import java.util.UUID
 
 /**
@@ -23,7 +29,65 @@ import java.util.UUID
  */
 object ChatImporter {
 
+    /** 导入文件大小上限：2MB。超过时只读友好提示，不硬读进内存 */
+    const val MAX_IMPORT_BYTES = 2L * 1024 * 1024
+    /** 导入文本字符上限：50 万，避免 BasicTextField / 解析器 OOM */
+    const val MAX_IMPORT_CHARS = 500_000
+
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    /** 安全读取文档：先查声明大小，再流式按字符数限流，绝不一次性 readBytes */
+    data class LimitedText(
+        val text: String,
+        val truncated: Boolean,
+        val byteSize: Long,
+    )
+
+    suspend fun readTextLimited(
+        context: Context,
+        uri: Uri,
+        maxBytes: Long = MAX_IMPORT_BYTES,
+        maxChars: Int = MAX_IMPORT_CHARS,
+    ): Result<LimitedText> = withContext(Dispatchers.IO) {
+        runCatching {
+            val declared = runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+                    ?.use { c ->
+                        val idx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (idx >= 0 && c.moveToFirst()) c.getLong(idx) else -1L
+                    } ?: -1L
+            }.getOrDefault(-1L)
+            if (declared > maxBytes) {
+                throw IllegalArgumentException(
+                    "文件约 ${declared / 1024 / 1024}MB，超过 ${maxBytes / 1024 / 1024}MB 限制，请拆分后再导入"
+                )
+            }
+
+            val sb = StringBuilder()
+            var truncated = false
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("无法打开这个文件")
+            stream.use { input ->
+                InputStreamReader(input, Charsets.UTF_8).use { reader ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = reader.read(buf)
+                        if (n < 0) break
+                        val room = maxChars - sb.length
+                        if (room <= 0) { truncated = true; break }
+                        val take = minOf(n, room)
+                        sb.append(buf, 0, take)
+                        if (take < n || sb.length >= maxChars) {
+                            // 已到字符上限，探测是否还有内容，以便准确提示截断
+                            if (reader.read() != -1) truncated = true
+                            break
+                        }
+                    }
+                }
+            }
+            LimitedText(sb.toString(), truncated, declared)
+        }
+    }
 
     data class ImportResult(
         val conversations: List<ConversationEntity>,
@@ -125,7 +189,9 @@ object ChatImporter {
     // ---------------------------------------------------------------- 解析核心
 
     private fun extract(raw: String): Result<List<ParsedChat>> {
-        val text = raw.trim()
+        // 兜底限长：即使调用方直接传入长字符串，也不让解析阶段吃爆内存
+        val trimmed = raw.trim()
+        val text = if (trimmed.length > MAX_IMPORT_CHARS) trimmed.take(MAX_IMPORT_CHARS) else trimmed
         if (text.isEmpty()) return Result.failure(IllegalArgumentException("内容为空"))
         return runCatching {
             if (text.startsWith("[") || text.startsWith("{")) parseJsonChats(text)
@@ -262,18 +328,32 @@ object ChatImporter {
         "A:", "GPT:", "ChatGPT:", "Claude:", "模型：", "模型:"
     )
 
+    /** 纯文本解析上限：避免超长文档生成几十万条消息或单条巨型消息 */
+    private const val MAX_PLAIN_LINES = 20_000
+    private const val MAX_PLAIN_PAIRS = 500
+    private const val MAX_PLAIN_CHARS_PER_MSG = 200_000
+
+    private fun clipPlain(text: String): String =
+        if (text.length <= MAX_PLAIN_CHARS_PER_MSG) text
+        else text.take(MAX_PLAIN_CHARS_PER_MSG).trimEnd() + "\n\n［内容已截断］"
+
     private fun parsePlainChat(text: String): ParsedChat {
         val pairs = mutableListOf<Pair<String, String>>()
         var curRole: String? = null
         val buf = StringBuilder()
+        var lineCount = 0
 
         fun flush() {
             val c = buf.toString().trim()
-            if (curRole != null && c.isNotEmpty()) pairs.add(curRole!! to c)
+            if (curRole != null && c.isNotEmpty() && pairs.size < MAX_PLAIN_PAIRS) {
+                pairs.add(curRole!! to clipPlain(c))
+            }
             buf.clear()
         }
 
-        text.lines().forEach { line ->
+        // lineSequence 不一次性生成整份 List<String>，配合行数上限保护主线程之外的内存
+        for (line in text.lineSequence()) {
+            if (lineCount++ >= MAX_PLAIN_LINES) break
             val trimmed = line.trim()
             val matched = userPrefixes.firstOrNull { trimmed.startsWith(it) }
                 ?: aiPrefixes.firstOrNull { trimmed.startsWith(it) }
@@ -289,12 +369,13 @@ object ChatImporter {
         flush()
 
         if (pairs.isEmpty()) {
-            // 兜底：没有角色前缀的整段文字，当作一条 user 消息导入
+            // 兜底：没有角色前缀的整段文字，当作一条 user 消息导入（限长）
             val whole = text.trim()
             if (whole.isNotEmpty()) {
+                val kept = clipPlain(whole)
                 return ParsedChat(
-                    title = whole.replace("\n", " ").take(24),
-                    pairs = listOf("user" to whole),
+                    title = kept.replace("\n", " ").take(24),
+                    pairs = listOf("user" to kept),
                     createdAt = System.currentTimeMillis(),
                 )
             }

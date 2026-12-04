@@ -1,6 +1,7 @@
 package com.mindisle.app.ui.screens
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -43,9 +44,12 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Refresh
@@ -62,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -86,13 +91,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mindisle.app.data.db.ConversationEntity
 import com.mindisle.app.data.db.MessageEntity
+import com.mindisle.app.data.model.ImagePart
 import com.mindisle.app.data.model.Role
 import com.mindisle.app.data.model.Skill
+import com.mindisle.app.ui.BackConsumed
+import com.mindisle.app.ui.LocalBackConsumed
 import com.mindisle.app.ui.components.HairlineDivider
 import com.mindisle.app.ui.components.MarkdownText
 import com.mindisle.app.ui.components.Pill
 import com.mindisle.app.ui.components.TypingDots
 import com.mindisle.app.ui.theme.LocalExtendedColors
+import com.mindisle.app.util.ChatImporter
+import com.mindisle.app.util.ImageCompressor
 import com.mindisle.app.util.Tokens
 import com.mindisle.app.vm.AppViewModel
 import com.mindisle.app.vm.ChatViewModel
@@ -129,8 +139,13 @@ fun ChatScreen(
     val skills = root.skills.filter { it.id in skillIds }
 
     var input by remember { mutableStateOf("") }
-    // 导入到输入框的内容，发送时把来源标签带到消息上
-    var pendingSourceLabel by remember { mutableStateOf("") }
+    // 导入文档暂存在内存：输入框只显示文件 chip，发送时才作为 user 消息入库
+    var pendingDoc by remember { mutableStateOf<Pair<String, String>?>(null) }
+    // 待发送图片（Base64 内联），输入框只显示缩略 chip
+    var pendingImages by remember { mutableStateOf<List<Pair<String, ImagePart>>>(emptyList()) }
+    var showAttachMenu by remember { mutableStateOf(false) }
+    var compressing by remember { mutableStateOf(false) }
+    var sendingDoc by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showTitleMenu by remember { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<MessageEntity?>(null) }
@@ -138,10 +153,48 @@ fun ChatScreen(
     var deleteTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var showModelPicker by remember { mutableStateOf(false) }
     var showImportSheet by remember { mutableStateOf(false) }
+    var openMenuId by remember { mutableStateOf<String?>(null) }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+
+    // 导入文档可用的上下文预算：留出余量给追问和历史消息
+    val docModel = root.providers.firstOrNull { it.id == conv?.providerId }
+        ?.models?.firstOrNull { it.id == conv?.modelId }
+    val docBudget = remember(docModel?.contextWindow, docModel?.maxOutputTokens, root.settings.historyBudgetRatio) {
+        val ctx = docModel?.contextWindow ?: 32_000
+        val base = (ctx * root.settings.historyBudgetRatio).toInt().coerceAtLeast(2000) -
+            (docModel?.maxOutputTokens ?: 4096).coerceAtMost(ctx / 4)
+        // 不超过模型窗口的 50%，并留出余量给追问和历史消息
+        minOf((base.coerceAtLeast(2000) * 0.6).toInt(), (ctx * 0.5).toInt())
+            .coerceAtLeast(2000)
+    }
+
+    // 返回键优先级：先关闭本页弹层（Sheet / Dialog / Menu），再由 RootScreen 退栈
+    val overlayOpen = showSettingsSheet || showTitleMenu || editTarget != null || deleteTarget != null ||
+        showModelPicker || showImportSheet || showAttachMenu || openMenuId != null
+    val backConsumed = LocalBackConsumed.current
+    BackHandler(enabled = overlayOpen) {
+        when {
+            showAttachMenu -> showAttachMenu = false
+            showTitleMenu -> showTitleMenu = false
+            showModelPicker -> showModelPicker = false
+            showSettingsSheet -> showSettingsSheet = false
+            showImportSheet -> showImportSheet = false
+            editTarget != null -> editTarget = null
+            deleteTarget != null -> deleteTarget = null
+            openMenuId != null -> openMenuId = null
+        }
+    }
+    LaunchedEffect(overlayOpen, convId) {
+        backConsumed.value = BackConsumed(convId, overlayOpen)
+    }
+    DisposableEffect(convId) {
+        onDispose {
+            if (backConsumed.value.owner == convId) backConsumed.value = BackConsumed("", false)
+        }
+    }
 
     // 导出为 .md 文件：先记下待写内容，再弹出系统文件选择器
     var pendingExport by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -161,6 +214,39 @@ fun ChatScreen(
         exportLauncher.launch(request.first)
     }
 
+    // 图片多选：压缩成 Base64 后再挂到输入框 chip
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            compressing = true
+            val added = mutableListOf<Pair<String, ImagePart>>()
+            var failed = 0
+            uris.take(4).forEach { uri ->
+                val name = runCatching {
+                    val cursor = context.contentResolver.query(
+                        uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null
+                    )
+                    cursor?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull() ?: "图片"
+                ImageCompressor.compress(context, uri).onSuccess { part ->
+                    added.add(name to part)
+                }.onFailure { failed++ }
+            }
+            compressing = false
+            pendingImages = (pendingImages + added).take(4)
+            val msg = buildString {
+                append("已添加 ${added.size} 张图片")
+                if (failed > 0) append("，$failed 张读取失败")
+                if (uris.size > 4) append("（单次最多 4 张）")
+            }
+            vm.showToast(msg)
+        }
+    }
+
     // 自动滚动到底：流式时用瞬时滚动避免逐字动画卡顿
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
         if (messages.isNotEmpty()) {
@@ -175,6 +261,55 @@ fun ChatScreen(
             vm.showToast(it)
             chatVm.clearError()
         }
+    }
+
+    /** 发送：先提交 pendingDoc 为 user 消息，再发用户输入的问题（空输入用默认追问），图片随最后一次请求携带 */
+    fun submitMessage() {
+        if (streaming || sendingDoc || compressing) return
+        val doc = pendingDoc
+        val typed = input.trim()
+        val images = pendingImages.map { it.second }
+        if (doc == null && typed.isEmpty() && images.isEmpty()) return
+        val question = typed.ifEmpty {
+            when {
+                doc != null && images.isNotEmpty() -> "请帮我看看这个文件和图片"
+                doc != null -> "请帮我看看这个文件"
+                images.isNotEmpty() -> "请帮我看看这张图片"
+                else -> return
+            }
+        }
+        if (doc == null) {
+            input = ""
+            pendingImages = emptyList()
+            chatVm.send(
+                question, role, skills, root.settings.streaming, { },
+                sourceLabel = "", images = images,
+            )
+            return
+        }
+        sendingDoc = true
+        chatVm.appendFromText(
+            raw = doc.second,
+            modelLabel = conv?.modelLabel.orEmpty(),
+            sourceLabel = doc.first,
+            maxDocTokens = docBudget,
+            onDone = { outcome ->
+                sendingDoc = false
+                if (outcome.count > 0) {
+                    pendingDoc = null
+                    pendingImages = emptyList()
+                    input = ""
+                    vm.showToast(
+                        if (outcome.truncated) "文档已加入对话，内容已按模型窗口截断"
+                        else "文档已加入对话"
+                    )
+                    chatVm.send(
+                        question, role, skills, root.settings.streaming, { },
+                        sourceLabel = "", images = images,
+                    )
+                }
+            },
+        )
     }
 
     Column(
@@ -298,6 +433,8 @@ fun ChatScreen(
                         },
                         onEdit = { editTarget = m; editText = m.content },
                         onDelete = { deleteTarget = m },
+                        menuExpanded = openMenuId == m.id,
+                        onMenuChange = { open -> openMenuId = if (open) m.id else null },
                     )
                 }
 
@@ -319,6 +456,88 @@ fun ChatScreen(
                 .padding(horizontal = 12.dp)
                 .padding(bottom = 8.dp, top = 4.dp)
         ) {
+            pendingDoc?.let { doc ->
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                RoundedCornerShape(8.dp),
+                            )
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
+                            .clickable(enabled = !sendingDoc) { pendingDoc = null }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Rounded.Description, null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                doc.first.substringBefore(" · ").take(30),
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text("×", fontSize = 13.sp, color = ext.muted)
+                        }
+                    }
+                    Spacer(Modifier.width(7.dp))
+                    Text("发送时一起提交", fontSize = 10.sp, color = ext.muted)
+                }
+            }
+            // 图片附件 chips
+            if (pendingImages.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    pendingImages.forEachIndexed { idx, (name, _) ->
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
+                                .clickable(enabled = !sendingDoc) {
+                                    pendingImages = pendingImages.toMutableList().also { it.removeAt(idx) }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Rounded.Image, null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    name.take(20),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 110.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("×", fontSize = 13.sp, color = ext.muted)
+                            }
+                        }
+                    }
+                }
+            }
             if (root.settings.showTokenMeter && messages.isNotEmpty()) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 3.dp),
@@ -348,13 +567,52 @@ fun ChatScreen(
                     .clip(RoundedCornerShape(24.dp))
                     .background(ext.surfaceElevated)
                     .border(1.dp, ext.hairline, RoundedCornerShape(24.dp))
-                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
+                // + 号：图片 / 文档（都支持多选）
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = !streaming && !compressing) { showAttachMenu = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.Add, "添加附件",
+                        tint = if (streaming || compressing) ext.muted.copy(alpha = 0.4f) else ext.muted,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = showAttachMenu,
+                    onDismissRequest = { showAttachMenu = false },
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("图片（可多选）") },
+                        leadingIcon = { Icon(Icons.Rounded.Image, null, Modifier.size(18.dp)) },
+                        onClick = {
+                            showAttachMenu = false
+                            if (docModel?.supportsVision != true) {
+                                vm.showToast("当前模型未开启图片输入，请到「模型参数」里勾选「支持图片输入」")
+                            } else {
+                                imagePicker.launch("image/*")
+                            }
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("文档（可多选）") },
+                        leadingIcon = { Icon(Icons.Rounded.Description, null, Modifier.size(18.dp)) },
+                        onClick = { showAttachMenu = false; showImportSheet = true },
+                    )
+                }
                 Box(Modifier.weight(1f).padding(vertical = 8.dp)) {
                     if (input.isEmpty()) {
                         Text(
-                            if (streaming) "正在回复…" else "说点什么",
+                            if (streaming) "正在回复…"
+                        else if (pendingDoc != null) "基于这个文件，你想问什么？"
+                        else "说点什么",
                             style = MaterialTheme.typography.bodyLarge,
                             color = ext.muted.copy(alpha = 0.7f),
                         )
@@ -378,22 +636,12 @@ fun ChatScreen(
                         .background(
                             when {
                                 streaming -> MaterialTheme.colorScheme.error.copy(alpha = 0.15f)
-                                input.isNotBlank() -> MaterialTheme.colorScheme.primary
+                                input.isNotBlank() || pendingDoc != null -> MaterialTheme.colorScheme.primary
                                 else -> ext.muted.copy(alpha = 0.14f)
                             }
                         )
-                        .clickable(enabled = streaming || input.isNotBlank()) {
-                            if (streaming) {
-                                chatVm.stop()
-                            } else {
-                                val text = input.trim()
-                                if (text.isNotEmpty()) {
-                                    input = ""
-                                    val label = pendingSourceLabel
-                                    pendingSourceLabel = ""
-                                    chatVm.send(text, role, skills, root.settings.streaming, { }, label)
-                                }
-                            }
+                        .clickable(enabled = streaming || ((input.isNotBlank() || pendingDoc != null) && !sendingDoc)) {
+                            if (streaming) chatVm.stop() else submitMessage()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -402,7 +650,7 @@ fun ChatScreen(
                         if (streaming) "停止" else "发送",
                         tint = when {
                             streaming -> MaterialTheme.colorScheme.error
-                            input.isNotBlank() -> MaterialTheme.colorScheme.onPrimary
+                            input.isNotBlank() || pendingDoc != null -> MaterialTheme.colorScheme.onPrimary
                             else -> ext.muted
                         },
                         modifier = Modifier.size(19.dp),
@@ -485,13 +733,11 @@ fun ChatScreen(
         ImportToChatSheet(
             onDismiss = { showImportSheet = false },
             onAppend = { raw, sourceLabel, done ->
-                done()
-                // 不重复入库：把原文放进输入框，用户可直接追加问题后发送
-                input = if (input.isBlank()) raw
-                        else input.trimEnd() + "\n\n" + raw
-                pendingSourceLabel = sourceLabel
+                // 只暂存到内存，输入框显示文件 chip；发送时再入库并按模型窗口截断
+                pendingDoc = sourceLabel to raw
+                done(true)
                 showImportSheet = false
-                vm.showToast("内容已放入输入框，补充问题后即可发送")
+                vm.showToast("文件已载入，输入问题后发送即可")
             },
         )
     }
@@ -548,12 +794,19 @@ private fun MessageBubble(
     onRegenerate: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    menuExpanded: Boolean,
+    onMenuChange: (Boolean) -> Unit,
 ) {
     val ext = LocalExtendedColors.current
     val clip = LocalClipboardManager.current
     val isUser = m.role == "user"
-    var menu by remember { mutableStateOf(false) }
+    // 导入的文档消息只展示预览，避免 Compose 再次排版几十万字符
+    val compactDoc = m.content.length > 2000 || (isUser && m.sourceLabel.isNotBlank())
     var showReasoning by remember { mutableStateOf(false) }
+    var actionsExpanded by remember { mutableStateOf(false) }
+    // 只有 AI 回复且拿到了用量/耗时才显示底部信息，用户消息保持干净
+    val hasMetrics = !isUser && !isStreaming &&
+        (m.completionTokens > 0 || m.promptTokens > 0 || m.durationMs > 0)
 
     Row(
         Modifier.fillMaxWidth(),
@@ -587,7 +840,7 @@ private fun MessageBubble(
                 .background(if (isUser) ext.userBubble else ext.aiBubble)
                 .combinedClickableCompat(
                     onClick = {},
-                    onLongClick = { menu = true },
+                    onLongClick = { onMenuChange(true) },
                 )
                 .animateContentSize(tween(160))
                 .padding(horizontal = 14.dp, vertical = 10.dp)
@@ -650,6 +903,32 @@ private fun MessageBubble(
                     if (isUser) ext.onUserBubble else MaterialTheme.colorScheme.primary,
                     Modifier.padding(vertical = 3.dp)
                 )
+            } else if (compactDoc) {
+                Column {
+                    Text(
+                        if (isUser && m.sourceLabel.isNotBlank()) {
+                            "文档已导入（${m.content.length} 字符）"
+                        } else "长消息（${m.content.length} 字符）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isUser) ext.onUserBubble else ext.onAiBubble,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        m.content.take(300) + if (m.content.length > 300) "…" else "",
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = if (isUser) ext.onUserBubble else ext.onAiBubble,
+                        maxLines = 8,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        "完整内容已保存在对话中，AI 可读取",
+                        fontSize = 10.sp,
+                        color = if (isUser) ext.onUserBubble.copy(alpha = 0.65f) else ext.onAiBubble.copy(alpha = 0.65f),
+                    )
+                }
             } else {
                 if (isUser) {
                     Text(
@@ -694,11 +973,62 @@ private fun MessageBubble(
                     Text("已编辑", fontSize = 10.sp, color = ext.muted.copy(alpha = 0.7f))
                 }
             }
+
+            // 底部折叠信息：默认只有一行极淡的「用时 · token」，点开才出现操作按钮，
+            // 避免每条消息都挂一排按钮影响阅读观感。用户消息与流式中的消息不显示。
+            if (hasMetrics) {
+                val dim = if (isUser) {
+                    ext.onUserBubble.copy(alpha = 0.55f)
+                } else ext.onAiBubble.copy(alpha = 0.55f)
+                Spacer(Modifier.height(7.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(dim.copy(alpha = 0.18f))
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(5.dp))
+                        .clickable { actionsExpanded = !actionsExpanded }
+                        .padding(top = 6.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        formatMetrics(m.durationMs, m.promptTokens, m.completionTokens),
+                        fontSize = 9.5.sp,
+                        color = dim,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Icon(
+                        if (actionsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        null,
+                        tint = dim,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+                if (actionsExpanded) {
+                    Spacer(Modifier.height(2.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MetricAction(Icons.Rounded.ContentCopy, "复制", dim) {
+                            clip.setText(AnnotatedString(m.content))
+                        }
+                        MetricAction(Icons.Rounded.Refresh, "重新生成", dim) { onRegenerate() }
+                        MetricAction(Icons.Rounded.Delete, "删除", ext.danger.copy(alpha = 0.9f)) { onDelete() }
+                    }
+                }
+            }
         }
 
         DropdownMenu(
-            expanded = menu,
-            onDismissRequest = { menu = false },
+            expanded = menuExpanded,
+            onDismissRequest = { onMenuChange(false) },
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
             DropdownMenuItem(
@@ -706,30 +1036,75 @@ private fun MessageBubble(
                 leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(17.dp)) },
                 onClick = {
                     clip.setText(AnnotatedString(m.content))
-                    menu = false
+                    onMenuChange(false)
                 },
             )
-            if (isUser) {
+            if (isUser && !compactDoc) {
                 DropdownMenuItem(
                     text = { Text("编辑") },
                     leadingIcon = { Icon(Icons.Rounded.Edit, null, Modifier.size(17.dp)) },
-                    onClick = { menu = false; onEdit() },
+                    onClick = { onMenuChange(false); onEdit() },
                 )
             } else {
                 DropdownMenuItem(
                     text = { Text("重新生成") },
                     leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(17.dp)) },
-                    onClick = { menu = false; onRegenerate() },
+                    onClick = { onMenuChange(false); onRegenerate() },
                 )
             }
             DropdownMenuItem(
                 text = { Text("删除", color = ext.danger) },
                 leadingIcon = { Icon(Icons.Rounded.Delete, null, Modifier.size(17.dp), tint = ext.danger) },
-                onClick = { menu = false; onDelete() },
+                onClick = { onMenuChange(false); onDelete() },
             )
         }
     }
 }
+
+/** 消息底部展开后的小操作按钮，尽量压低视觉重量 */
+@Composable
+private fun MetricAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(tint.copy(alpha = 0.09f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(12.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(label, fontSize = 10.sp, color = tint, maxLines = 1)
+    }
+}
+
+private fun formatMetrics(durationMs: Long, promptTokens: Int, completionTokens: Int): String = buildString {
+    if (durationMs > 0) {
+        append(
+            if (durationMs < 1000) "${durationMs}ms"
+            else String.format("%.1fs", durationMs / 1000.0)
+        )
+    }
+    val total = promptTokens + completionTokens
+    if (total > 0) {
+        if (isNotEmpty()) append(" · ")
+        append(formatTokens(total)).append(" tokens")
+        if (promptTokens > 0 && completionTokens > 0) {
+            append("（入 ").append(formatTokens(promptTokens))
+                .append(" / 出 ").append(formatTokens(completionTokens)).append("）")
+        }
+    }
+    if (isEmpty()) append("本轮用量")
+}
+
+private fun formatTokens(n: Int): String = if (n >= 1000) {
+    String.format("%.1fk", n / 1000.0)
+} else n.toString()
 
 // ------------------------------------------------------------------ 对话设置
 
@@ -899,34 +1274,55 @@ private fun importSourceLabel(name: String?, raw: String): String {
 @Composable
 private fun ImportToChatSheet(
     onDismiss: () -> Unit,
-    onAppend: (String, String, () -> Unit) -> Unit,
+    onAppend: (String, String, (Boolean) -> Unit) -> Unit,
 ) {
     val ext = LocalExtendedColors.current
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
 
     var raw by remember { mutableStateOf("") }
     var fileName by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
     var hint by remember { mutableStateOf<String?>(null) }
+    // 长文档只用卡片预览，不让 BasicTextField 渲染几十万字符
+    var previewOnly by remember { mutableStateOf(false) }
+    val preview = remember(raw) { raw.take(300) }
 
     val picker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val text = context.contentResolver.openInputStream(uri)?.use {
-                it.readBytes().toString(Charsets.UTF_8)
-            }.orEmpty()
-            if (text.isBlank()) {
-                hint = "文件为空或无法读取（仅支持 UTF-8 文本）"
-            } else {
-                raw = text
-                fileName = uri.lastPathSegment?.substringAfterLast('/')
-                hint = null
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        working = true
+        hint = null
+        scope.launch {
+            val parts = mutableListOf<Pair<String, String>>()
+            var failed = 0
+            var truncated = false
+            uris.forEach { uri ->
+                ChatImporter.readTextLimited(context, uri).onSuccess { loaded ->
+                    if (loaded.text.isNotBlank()) {
+                        val name = uri.lastPathSegment?.substringAfterLast('/') ?: "文档"
+                        parts.add(name to loaded.text)
+                        if (loaded.truncated) truncated = true
+                    } else failed++
+                }.onFailure { failed++ }
             }
-        }.onFailure {
-            hint = "读取失败：${it.message}"
+            working = false
+            if (parts.isEmpty()) {
+                hint = "没有读取到有效内容（仅支持 UTF-8 文本）"
+                return@launch
+            }
+            raw = parts.joinToString("\n\n") { (name, text) ->
+                "【文件：$name】\n$text"
+            }
+            fileName = parts.first().first + if (parts.size > 1) " 等 ${parts.size} 份" else ""
+            previewOnly = raw.length > 2000
+            hint = buildString {
+                if (truncated) append("部分文件过长已截取；")
+                if (failed > 0) append("$failed 份读取失败；")
+                if (isNotEmpty()) append("其余已载入")
+            }.ifBlank { null }
         }
     }
 
@@ -958,7 +1354,7 @@ private fun ImportToChatSheet(
             )
             Spacer(Modifier.height(5.dp))
             Text(
-                "内容会放进输入框，你可在后面补充问题，发送后 AI 即可基于它回复",
+                "内容会作为一条消息加入对话，AI 可直接读取；导入后只需在输入框补充追问",
                 fontSize = 11.5.sp,
                 color = ext.muted,
             )
@@ -999,7 +1395,7 @@ private fun ImportToChatSheet(
                         .height(42.dp)
                         .clip(RoundedCornerShape(11.dp))
                         .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.1f))
-                        .clickable {
+                        .clickable(enabled = !working) {
                             picker.launch(
                                 arrayOf("application/json", "text/plain", "text/markdown", "*/*")
                             )
@@ -1007,7 +1403,7 @@ private fun ImportToChatSheet(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        "选择文件",
+                        "选择文件（可多选）",
                         fontSize = 12.5.sp,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.Medium,
@@ -1037,32 +1433,78 @@ private fun ImportToChatSheet(
 
             Spacer(Modifier.height(12.dp))
 
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(ext.surfaceElevated)
-                    .padding(12.dp)
-            ) {
-                if (raw.isEmpty()) {
+            if (raw.isNotEmpty() && previewOnly) {
+                // 大文档卡片：只渲染前 300 字，避免 Compose 排版整篇内容
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ext.surfaceElevated)
+                        .padding(12.dp)
+                ) {
                     Text(
-                        "我：最近有点累\nAI：听起来是工作的事？\n\n或直接粘贴一整段文档",
+                        "内容已载入（${raw.length} 字符）",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.height(7.dp))
+                    Text(
+                        preview + if (raw.length > 300) "…" else "",
                         fontSize = 11.5.sp,
-                        color = ext.muted.copy(alpha = 0.45f),
-                        lineHeight = 18.sp,
+                        color = ext.muted,
+                        lineHeight = 17.sp,
+                        maxLines = 8,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "长文档已切换为预览模式；导入时会按模型上下文窗口自动截断",
+                        fontSize = 10.5.sp,
+                        color = ext.muted.copy(alpha = 0.75f),
+                        lineHeight = 15.sp,
                     )
                 }
-                BasicTextField(
-                    value = raw,
-                    onValueChange = { raw = it; hint = null },
-                    textStyle = MaterialTheme.typography.bodySmall.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 300.dp),
-                )
+            } else {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ext.surfaceElevated)
+                        .padding(12.dp)
+                ) {
+                    if (raw.isEmpty()) {
+                        Text(
+                            "我：最近有点累\nAI：听起来是工作的事？\n\n或直接粘贴一整段文档",
+                            fontSize = 11.5.sp,
+                            color = ext.muted.copy(alpha = 0.45f),
+                            lineHeight = 18.sp,
+                        )
+                    }
+                    BasicTextField(
+                        value = raw,
+                        onValueChange = { v ->
+                            val tooLong = v.length > ChatImporter.MAX_IMPORT_CHARS
+                            val capped = if (tooLong) v.take(ChatImporter.MAX_IMPORT_CHARS) else v
+                            val big = capped.length > 2000
+                            raw = capped
+                            previewOnly = big
+                            hint = when {
+                                tooLong && big -> "内容超过 50 万字符，已截断并切换为预览卡片"
+                                tooLong -> "内容超过 50 万字符，已截断"
+                                big -> "内容较长，已切换为预览卡片"
+                                else -> null
+                            }
+                        },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 300.dp),
+                    )
+                }
             }
 
             Row(
@@ -1082,7 +1524,7 @@ private fun ImportToChatSheet(
                         color = ext.muted,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .clickable { raw = ""; fileName = null }
+                            .clickable { raw = ""; fileName = null; previewOnly = false; hint = null }
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
@@ -1106,12 +1548,15 @@ private fun ImportToChatSheet(
                     )
                     .clickable(enabled = raw.isNotBlank() && !working) {
                         working = true
-                        onAppend(raw, importSourceLabel(fileName, raw)) { working = false }
+                        onAppend(raw, importSourceLabel(fileName, raw)) { ok ->
+                            working = false
+                            if (!ok) hint = "导入失败，请检查内容格式或稍后重试"
+                        }
                     },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    if (working) "正在处理…" else "放入输入框",
+                    if (working) "正在处理…" else "导入到对话",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (raw.isNotBlank()) MaterialTheme.colorScheme.onPrimary else ext.muted,

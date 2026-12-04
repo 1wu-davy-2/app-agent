@@ -1,8 +1,10 @@
 package com.mindisle.app.vm
 
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mindisle.app.data.db.MessageEntity
+import com.mindisle.app.data.model.ImagePart
 import com.mindisle.app.data.model.Role
 import com.mindisle.app.data.model.Skill
 import com.mindisle.app.data.model.StreamEvent
@@ -41,6 +43,13 @@ class ChatViewModel(
 
     /** 本地尚未落库的流式消息（占位/增量），优先级高于数据库 */
     private var localStreaming: MessageEntity? = null
+
+    /** 本轮流式开始时刻（elapsedRealtime），用于统计 AI 回复耗时 */
+    private var streamStartedAt: Long = 0L
+
+    /** 从本轮开始到现在的耗时；未开始过则返回 0 */
+    private fun elapsedSinceStart(): Long =
+        if (streamStartedAt > 0L) SystemClock.elapsedRealtime() - streamStartedAt else 0L
 
     init {
         viewModelScope.launch {
@@ -82,6 +91,7 @@ class ChatViewModel(
         streaming: Boolean,
         onTitleMayChange: () -> Unit,
         sourceLabel: String = "",
+        images: List<ImagePart> = emptyList(),
     ) {
         if (text.isBlank() || _streaming.value) return
         viewModelScope.launch {
@@ -115,6 +125,7 @@ class ChatViewModel(
                 role = role,
                 skills = skills,
                 createdAt = placeholder.createdAt,
+                images = images,
             )
         }
     }
@@ -146,8 +157,11 @@ class ChatViewModel(
         role: Role?,
         skills: List<Skill>,
         createdAt: Long,
+        images: List<ImagePart> = emptyList(),
     ) {
         job?.cancel()
+        // 用 elapsedRealtime 计时，抗系统时间跳变
+        streamStartedAt = SystemClock.elapsedRealtime()
         _streamingId.value = assistantId
         _streaming.value = true
         _error.value = null
@@ -155,14 +169,20 @@ class ChatViewModel(
 
         job = viewModelScope.launch {
             val conv = repo.conversationOnce(convId) ?: run {
-                finishStream(assistantId, placeholder, false, "会话不存在")
+                finishStream(assistantId, placeholder, false, "会话不存在", durationMs = elapsedSinceStart())
                 return@launch
             }
 
             val history = repo.messages(convId).first().filter { it.id != assistantId }
-            val req = repo.buildRequest(conv, history, role, skills).getOrElse { e ->
+            val req = repo.buildRequest(conv, history, role, skills, images).getOrElse { e ->
                 val msg = e.message ?: "请求构建失败"
-                finishStream(assistantId, placeholder.copy(failed = true, errorMessage = msg), true, msg)
+                finishStream(
+                    assistantId,
+                    placeholder.copy(failed = true, errorMessage = msg),
+                    true,
+                    msg,
+                    durationMs = elapsedSinceStart(),
+                )
                 return@launch
             }
 
@@ -213,25 +233,28 @@ class ChatViewModel(
                 failed = failed,
                 errorMessage = if (failed) failMsg else "",
             )
-            finishStream(assistantId, finalMsg, failed && finalMsg.content.isBlank(), failMsg)
+            finishStream(assistantId, finalMsg, failed && finalMsg.content.isBlank(), failMsg, durationMs = elapsedSinceStart())
         }
     }
 
-    /** 落库并清空本地流式态 */
+    /** 落库并清空本地流式态；durationMs 为本轮 AI 回复耗时 */
     private suspend fun finishStream(
         assistantId: String,
         msg: MessageEntity,
         showError: Boolean,
         errMsg: String,
+        durationMs: Long = 0L,
     ) {
-        runCatching { repo.updateMessage(msg) }
+        val finalMsg = msg.copy(durationMs = durationMs)
+        runCatching { repo.updateMessage(finalMsg) }
         localStreaming = null
         _messages.value = _messages.value
-            .map { if (it.id == assistantId) msg else it }
+            .map { if (it.id == assistantId) finalMsg else it }
             .distinctBy { it.id }
             .sortedWith(compareBy({ it.createdAt }, { it.id }))
         _streamingId.value = null
         _streaming.value = false
+        streamStartedAt = 0L
         if (showError && errMsg.isNotBlank()) _error.value = errMsg
     }
 
@@ -241,16 +264,24 @@ class ChatViewModel(
         val id = _streamingId.value
         val cur = localStreaming
         if (id != null && cur != null && cur.content.isNotBlank()) {
+            // 手动中断也把已耗时随当前增量一起落库
+            val finished = cur.copy(durationMs = elapsedSinceStart())
             viewModelScope.launch {
-                runCatching { repo.updateMessage(cur) }
+                runCatching { repo.updateMessage(finished) }
                 localStreaming = null
+                _messages.value = _messages.value
+                    .map { if (it.id == id) finished else it }
+                    .distinctBy { it.id }
+                    .sortedWith(compareBy({ it.createdAt }, { it.id }))
                 _streamingId.value = null
                 _streaming.value = false
+                streamStartedAt = 0L
             }
         } else {
             localStreaming = null
             _streamingId.value = null
             _streaming.value = false
+            streamStartedAt = 0L
         }
     }
 
@@ -258,36 +289,89 @@ class ChatViewModel(
         viewModelScope.launch { repo.editMessage(id, newContent) }
     }
 
+    /** 追加结果：条数 + 是否按模型窗口截断过 */
+    data class AppendOutcome(val count: Int, val truncated: Boolean)
+
     /**
-     * 把外部文档解析出的消息追加到当前会话。
-     * 无论成功失败都会回调 onDone（失败时为 0），避免 UI 卡在 loading 态。
+     * 把外部文档解析出的消息追加到当前会话（作为 user 消息入库，AI 可见）。
+     * [maxDocTokens] 为文档可用的上下文预算，超出时从尾部截断并在内容里留提示。
+     * 无论成功失败都会回调 onDone，避免 UI 卡在 loading 态。
      */
     fun appendFromText(
         raw: String,
         modelLabel: String,
         sourceLabel: String,
-        onDone: (Int) -> Unit,
+        onDone: (AppendOutcome) -> Unit,
+        maxDocTokens: Int = Int.MAX_VALUE,
     ) {
         viewModelScope.launch {
             val parsed = withContextIO { ChatImporter.parseForAppend(raw) }
             if (parsed.isFailure) {
                 val e = parsed.exceptionOrNull()
                 _error.value = "导入失败：${e?.message ?: "解析失败"}"
-                onDone(0)
+                onDone(AppendOutcome(0, false))
                 return@launch
             }
             val result = parsed.getOrThrow()
+            val (pairs, truncated) = withContextIO {
+                trimPairsToBudget(result.pairs, maxDocTokens)
+            }
+            if (pairs.isEmpty()) {
+                _error.value = "没有可导入的消息"
+                onDone(AppendOutcome(0, false))
+                return@launch
+            }
             val label = if (result.title.isNotBlank()) {
                 "$sourceLabel · ${result.title}"
             } else sourceLabel
-            val n = repo.appendMessages(convId, result.pairs, modelLabel, label)
+            val n = repo.appendMessages(convId, pairs, modelLabel, label)
             if (n == 0) {
                 _error.value = "没有追加任何消息"
-                onDone(0)
+                onDone(AppendOutcome(0, false))
                 return@launch
             }
-            onDone(n)
+            onDone(AppendOutcome(n, truncated))
         }
+    }
+
+    /** 按预算保留最新消息；单条超限时保留开头并标注截断 */
+    private fun trimPairsToBudget(
+        pairs: List<Pair<String, String>>,
+        maxTokens: Int,
+    ): Pair<List<Pair<String, String>>, Boolean> {
+        if (pairs.isEmpty() || maxTokens == Int.MAX_VALUE) return pairs to false
+        val kept = ArrayDeque<Pair<String, String>>()
+        var used = 0
+        var truncated = false
+        for (i in pairs.indices.reversed()) {
+            val (role, content) = pairs[i]
+            val room = maxTokens - used
+            if (room <= 8) { truncated = true; break }
+            var keptContent = content
+            var cost = Tokens.estimate(content) + 8
+            if (cost > room) {
+                if (kept.isNotEmpty()) { truncated = true; break }
+                keptContent = fitToTokens(content, (room - 24).coerceAtLeast(32))
+                cost = Tokens.estimate(keptContent) + 8
+                truncated = true
+            }
+            kept.addFirst(role to keptContent)
+            used += cost
+            if (i > 0 && used >= maxTokens) { truncated = true; break }
+        }
+        return kept.toList() to truncated
+    }
+
+    /** 二分查找能放下的最大前缀，避免长文本反复线性扫描 */
+    private fun fitToTokens(text: String, maxTokens: Int): String {
+        if (Tokens.estimate(text) <= maxTokens) return text
+        var lo = 0
+        var hi = text.length
+        while (lo < hi) {
+            val mid = (lo + hi + 1) / 2
+            if (Tokens.estimate(text.substring(0, mid)) <= maxTokens) lo = mid else hi = mid - 1
+        }
+        return text.substring(0, lo).trimEnd() + "\n\n［内容已按模型窗口截断］"
     }
 
     private suspend fun <T> withContextIO(block: () -> T): T =

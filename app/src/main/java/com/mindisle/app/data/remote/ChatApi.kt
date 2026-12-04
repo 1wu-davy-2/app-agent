@@ -2,6 +2,7 @@ package com.mindisle.app.data.remote
 
 import com.mindisle.app.data.model.ChatRequest
 import com.mindisle.app.data.model.ChatTurn
+import com.mindisle.app.data.model.ImagePart
 import com.mindisle.app.data.model.Protocol
 import com.mindisle.app.data.model.StreamEvent
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -51,16 +53,15 @@ class ChatApi(
     /** 拉取模型列表，返回 model id 列表 */
     fun listModels(protocol: String, baseUrl: String, apiKey: String): Result<List<String>> =
         runCatching {
-            val url = when (protocol) {
-                Protocol.ANTHROPIC -> join(baseUrl, "/v1/models")
-                else -> join(baseUrl, "/v1/models")
-            }
+            // 三种协议都通过 /v1/models 拉取模型列表
+            val url = join(baseUrl, "/v1/models")
             val reqBuilder = Request.Builder().url(url).get()
             when (protocol) {
                 Protocol.ANTHROPIC -> {
                     reqBuilder.header("x-api-key", apiKey)
                     reqBuilder.header("anthropic-version", "2023-06-01")
                 }
+                // OPENAI / RESPONSES 均用 Bearer 认证
                 else -> reqBuilder.header("Authorization", "Bearer $apiKey")
             }
             client.newCall(reqBuilder.build()).execute().use { resp ->
@@ -92,10 +93,12 @@ class ChatApi(
     fun stream(req: ChatRequest): Flow<StreamEvent> = callbackFlow {
         val bodyJson = when (req.protocol) {
             Protocol.ANTHROPIC -> anthropicBody(req)
+            Protocol.RESPONSES -> responsesBody(req)
             else -> openAiBody(req)
         }
         val url = when (req.protocol) {
             Protocol.ANTHROPIC -> join(req.baseUrl, "/v1/messages")
+            Protocol.RESPONSES -> join(req.baseUrl, "/v1/responses")
             else -> join(req.baseUrl, "/v1/chat/completions")
         }
 
@@ -109,6 +112,7 @@ class ChatApi(
                 rb.header("x-api-key", req.apiKey)
                 rb.header("anthropic-version", "2023-06-01")
             }
+            // OPENAI / RESPONSES 都使用 Bearer
             else -> rb.header("Authorization", "Bearer ${req.apiKey}")
         }
         req.extraHeaders.forEach { (k, v) -> if (k.isNotBlank()) rb.header(k, v) }
@@ -119,41 +123,51 @@ class ChatApi(
 
         val listener = object : EventSourceListener() {
             override fun onEvent(es: EventSource, id: String?, type: String?, data: String) {
-                if (data.isBlank() || data == "[DONE]") {
-                    if (data == "[DONE]") {
-                        if (!finished) {
-                            finished = true
-                            trySend(StreamEvent.Usage(promptTokens, completionTokens))
-                            trySend(StreamEvent.Completed)
-                        }
-                        close()
+                if (data.isBlank()) return
+                if (data == "[DONE]") {
+                    if (!finished) {
+                        finished = true
+                        trySend(StreamEvent.Usage(promptTokens, completionTokens))
+                        trySend(StreamEvent.Completed)
                     }
+                    close()
                     return
                 }
                 runCatching {
                     val obj = json.parseToJsonElement(data).jsonObject
-                    // 错误事件
-                    (obj["error"] as? JsonObject)?.let { err ->
-                        val msg = err["message"]?.jsonPrimitive?.contentOrNullSafe() ?: "服务返回错误"
+                    // 少数中转站把事件名放在 SSE 的 event 字段，JSON 内未必带 type
+                    val eventType = obj["type"]?.jsonPrimitive?.contentOrNullSafe() ?: type
+
+                    // 错误事件：error / response.failed（error 可能在 response 嵌套里）
+                    val errMsg = errorMessage(obj)
+                    if (errMsg != null || eventType == "error" || eventType == "response.failed") {
                         if (!finished) {
                             finished = true
-                            trySend(StreamEvent.Failed(msg))
-                            close()
+                            trySend(StreamEvent.Failed(errMsg ?: "服务返回错误"))
                         }
+                        close()
                         return
                     }
-                    if (req.protocol == Protocol.ANTHROPIC) handleAnthropic(obj) { ev -> trySend(ev) }
-                    else handleOpenAi(obj) { ev -> trySend(ev) }
 
-                    // usage 提取
-                    (obj["usage"] as? JsonObject)?.let { u ->
+                    when (req.protocol) {
+                        Protocol.ANTHROPIC -> handleAnthropic(obj) { ev -> trySend(ev) }
+                        Protocol.RESPONSES -> handleResponses(obj, eventType) { ev -> trySend(ev) }
+                        else -> handleOpenAi(obj) { ev -> trySend(ev) }
+                    }
+
+                    // usage 提取：Responses API 放在 response.usage 里
+                    val usageObj = (obj["usage"] as? JsonObject)
+                        ?: (obj["response"] as? JsonObject)?.get("usage") as? JsonObject
+                    usageObj?.let { u ->
                         u["prompt_tokens"]?.jsonPrimitive?.contentOrNullSafe()?.toIntOrNull()?.let { promptTokens = it }
                         u["completion_tokens"]?.jsonPrimitive?.contentOrNullSafe()?.toIntOrNull()?.let { completionTokens = it }
                         u["input_tokens"]?.jsonPrimitive?.contentOrNullSafe()?.toIntOrNull()?.let { promptTokens = it }
                         u["output_tokens"]?.jsonPrimitive?.contentOrNullSafe()?.toIntOrNull()?.let { completionTokens = it }
                     }
-                    // 完成信号
-                    val done = obj["type"]?.jsonPrimitive?.contentOrNullSafe() == "message_stop" ||
+
+                    // 完成信号：Responses API 用 response.completed
+                    val done = eventType == "message_stop" ||
+                        eventType == "response.completed" ||
                         (obj["choices"] as? JsonArray)?.any {
                             (it as? JsonObject)?.get("finish_reason")?.jsonPrimitive?.contentOrNullSafe() != null
                         } == true
@@ -246,7 +260,80 @@ class ChatApi(
         }
     }
 
+    /** Responses API 流式事件：文本走 delta，推理走 reasoning delta */
+    private inline fun handleResponses(
+        obj: JsonObject,
+        eventType: String?,
+        emit: (StreamEvent) -> Unit,
+    ) {
+        when (eventType) {
+            "response.output_text.delta" -> {
+                obj["delta"]?.jsonPrimitive?.contentOrNullSafe()?.let {
+                    if (it.isNotEmpty()) emit(StreamEvent.Delta(it))
+                }
+            }
+            "response.reasoning_summary_text.delta", "response.reasoning.delta", "response.reasoning_text.delta" -> {
+                obj["delta"]?.jsonPrimitive?.contentOrNullSafe()?.let {
+                    if (it.isNotEmpty()) emit(StreamEvent.Reasoning(it))
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- 请求体
+
+    /**
+     * 图片只附加到「最后一条 user 消息」上，历史消息一律保持纯文本字符串。
+     * req.images 为空时下面三个函数产出与原来完全一致（纯字符串 content）。
+     */
+
+    /** OpenAI chat/completions 的图文数组：text + image_url(data URI) */
+    private fun openAiVisionContent(text: String, images: List<ImagePart>): JsonArray = buildJsonArray {
+        add(buildJsonObject {
+            put("type", "text")
+            put("text", text)
+        })
+        images.forEach { img ->
+            add(buildJsonObject {
+                put("type", "image_url")
+                putJsonObject("image_url") {
+                    put("url", "data:${img.mimeType};base64,${img.base64}")
+                }
+            })
+        }
+    }
+
+    /** Responses API 的图文数组：input_text + input_image */
+    private fun responsesVisionContent(text: String, images: List<ImagePart>): JsonArray = buildJsonArray {
+        add(buildJsonObject {
+            put("type", "input_text")
+            put("text", text)
+        })
+        images.forEach { img ->
+            add(buildJsonObject {
+                put("type", "input_image")
+                put("image_url", "data:${img.mimeType};base64,${img.base64}")
+            })
+        }
+    }
+
+    /** Anthropic 的图文数组：text + image(base64 source) */
+    private fun anthropicVisionContent(text: String, images: List<ImagePart>): JsonArray = buildJsonArray {
+        add(buildJsonObject {
+            put("type", "text")
+            put("text", text)
+        })
+        images.forEach { img ->
+            add(buildJsonObject {
+                put("type", "image")
+                putJsonObject("source") {
+                    put("type", "base64")
+                    put("media_type", img.mimeType)
+                    put("data", img.base64)
+                }
+            })
+        }
+    }
 
     private fun openAiBody(req: ChatRequest): String = buildJsonObject {
         put("model", req.model)
@@ -262,13 +349,38 @@ class ChatApi(
                     put("content", req.system)
                 })
             }
-            req.turns.forEach { t ->
+            val lastUser = if (req.images.isEmpty()) -1
+            else req.turns.indexOfLast { it.role == "user" }
+            req.turns.forEachIndexed { i, t ->
                 add(buildJsonObject {
                     put("role", t.role)
-                    put("content", t.content)
+                    if (i == lastUser) put("content", openAiVisionContent(t.content, req.images))
+                    else put("content", t.content)
                 })
             }
         }
+    }.toString()
+
+    /** Responses API：system 放进 instructions，history 的 user/assistant content 直接用字符串 */
+    private fun responsesBody(req: ChatRequest): String = buildJsonObject {
+        put("model", req.model)
+        put("stream", true)
+        putJsonArray("input") {
+            val roleOf: (ChatTurn) -> String = { if (it.role == "assistant") "assistant" else "user" }
+            val lastUser = if (req.images.isEmpty()) -1
+            else req.turns.indexOfLast { roleOf(it) == "user" }
+            req.turns.forEachIndexed { i, t ->
+                add(buildJsonObject {
+                    put("role", roleOf(t))
+                    if (i == lastUser) put("content", responsesVisionContent(t.content, req.images))
+                    else put("content", t.content)
+                })
+            }
+        }
+        if (req.system.isNotBlank()) put("instructions", req.system)
+        put("max_output_tokens", req.maxTokens)
+        put("temperature", req.temperature)
+        put("top_p", req.topP)
     }.toString()
 
     private fun anthropicBody(req: ChatRequest): String = buildJsonObject {
@@ -279,10 +391,15 @@ class ChatApi(
         put("top_p", req.topP)
         if (req.system.isNotBlank()) put("system", req.system)
         putJsonArray("messages") {
-            req.turns.filter { it.role != "system" }.forEach { t ->
+            val turns = req.turns.filter { it.role != "system" }
+            val roleOf: (ChatTurn) -> String = { if (it.role == "assistant") "assistant" else "user" }
+            val lastUser = if (req.images.isEmpty()) -1
+            else turns.indexOfLast { roleOf(it) == "user" }
+            turns.forEachIndexed { i, t ->
                 add(buildJsonObject {
-                    put("role", if (t.role == "assistant") "assistant" else "user")
-                    put("content", t.content)
+                    put("role", roleOf(t))
+                    if (i == lastUser) put("content", anthropicVisionContent(t.content, req.images))
+                    else put("content", t.content)
                 })
             }
         }
@@ -290,10 +407,24 @@ class ChatApi(
 
     // ---------------------------------------------------------------- 工具
 
+    /** 兼容 error / response.failed：error 可能在顶层，也可能嵌在 response 里 */
+    private fun errorMessage(obj: JsonObject): String? {
+        val errEl = obj["error"] ?: (obj["response"] as? JsonObject)?.get("error")
+        val fromError = when (errEl) {
+            is JsonObject -> errEl["message"]?.jsonPrimitive?.contentOrNullSafe()
+                ?: errEl["code"]?.jsonPrimitive?.contentOrNullSafe()
+            is JsonPrimitive -> errEl.contentOrNullSafe()
+            else -> null
+        }
+        return (fromError ?: obj["message"]?.jsonPrimitive?.contentOrNullSafe())
+            ?.takeIf { it.isNotBlank() }
+    }
+
     private fun join(base: String, path: String): String {
         var b = base.trim().removeSuffix("/")
         // 用户可能直接贴了完整 endpoint
         if (b.endsWith("/v1/chat/completions")) b = b.removeSuffix("/v1/chat/completions")
+        if (b.endsWith("/v1/responses")) b = b.removeSuffix("/v1/responses")
         if (b.endsWith("/v1/messages")) b = b.removeSuffix("/v1/messages")
         if (b.endsWith("/v1")) b = b.removeSuffix("/v1")
         return b + path

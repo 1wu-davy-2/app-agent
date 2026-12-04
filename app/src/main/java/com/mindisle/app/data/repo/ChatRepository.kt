@@ -6,6 +6,7 @@ import com.mindisle.app.data.db.ConversationEntity
 import com.mindisle.app.data.db.MessageEntity
 import com.mindisle.app.data.model.ChatRequest
 import com.mindisle.app.data.model.ChatTurn
+import com.mindisle.app.data.model.ImagePart
 import com.mindisle.app.data.model.Protocol
 import com.mindisle.app.data.model.Provider
 import com.mindisle.app.data.model.Role
@@ -162,7 +163,8 @@ class ChatRepository(
                 content = c,
                 createdAt = t,
                 modelLabel = modelLabel,
-                sourceLabel = sourceLabel,
+                // 来源标签只标在用户消息上，避免导入的 AI 回复也显示来源徽标
+                sourceLabel = if (r == "user") sourceLabel else "",
             ).also { t += 1000 }
         }
         msgDao.upsertAll(newMsgs)
@@ -190,6 +192,7 @@ class ChatRepository(
         history: List<MessageEntity>,
         role: Role?,
         skills: List<Skill>,
+        images: List<ImagePart> = emptyList(),
     ): Result<ChatRequest> {
         val root = store.snapshot()
         val provider = root.providers.firstOrNull { it.id == conv.providerId }
@@ -200,6 +203,11 @@ class ChatRepository(
         val key = secrets.decrypt(provider.apiKeyEnc)
         if (key.isBlank()) return Result.failure(IllegalStateException("API Key 为空，请到设置里填写"))
 
+        // 防止给未开启视觉的模型发送图片导致 400
+        if (images.isNotEmpty() && !model.supportsVision) {
+            return Result.failure(IllegalStateException("当前模型未开启图片输入，请到模型参数里勾选「支持图片输入」"))
+        }
+
         val system = buildSystemPrompt(conv, role, skills)
 
         // 上下文预算裁剪
@@ -209,6 +217,7 @@ class ChatRepository(
 
         return Result.success(
             ChatRequest(
+                // 协议原样透传：openai / responses / anthropic，此处不做白名单过滤
                 protocol = provider.protocol.ifBlank { Protocol.OPENAI },
                 baseUrl = provider.baseUrl,
                 apiKey = key,
@@ -219,6 +228,7 @@ class ChatRepository(
                 topP = model.topP,
                 maxTokens = model.maxOutputTokens,
                 extraHeaders = provider.extraHeaders,
+                images = images,
             )
         )
     }

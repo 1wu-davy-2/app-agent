@@ -83,6 +83,7 @@ private data class ModelRow(
     var contextWindow: Int,
     var maxOutput: Int,
     var temperature: Float,
+    var supportsVision: Boolean,
     var exists: Boolean,
 )
 
@@ -116,6 +117,7 @@ fun ProviderEditScreen(
                         contextWindow = it.contextWindow,
                         maxOutput = it.maxOutputTokens,
                         temperature = it.temperature,
+                        supportsVision = it.supportsVision,
                         exists = true,
                     )
                 )
@@ -184,6 +186,7 @@ fun ProviderEditScreen(
                                     maxOutputTokens = r.maxOutput,
                                     temperature = r.temperature,
                                     enabled = r.selected,
+                                    supportsVision = r.supportsVision,
                                 )
                             }
                             vm.saveProvider(
@@ -216,19 +219,27 @@ fun ProviderEditScreen(
 
             // 协议
             SectionLabel("协议类型")
-            Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                    ProtocolChip(
+                        title = "OpenAI 兼容",
+                        subtitle = "中转站 / 官方 / 大多数聚合平台",
+                        selected = protocol == Protocol.OPENAI,
+                        modifier = Modifier.weight(1f),
+                    ) { protocol = Protocol.OPENAI }
+                    ProtocolChip(
+                        title = "Anthropic",
+                        subtitle = "Claude 原生 /v1/messages",
+                        selected = protocol == Protocol.ANTHROPIC,
+                        modifier = Modifier.weight(1f),
+                    ) { protocol = Protocol.ANTHROPIC }
+                }
                 ProtocolChip(
-                    title = "OpenAI 兼容",
-                    subtitle = "中转站 / 官方 / 大多数聚合平台",
-                    selected = protocol == Protocol.OPENAI,
-                    modifier = Modifier.weight(1f),
-                ) { protocol = Protocol.OPENAI }
-                ProtocolChip(
-                    title = "Anthropic",
-                    subtitle = "Claude 原生 /v1/messages",
-                    selected = protocol == Protocol.ANTHROPIC,
-                    modifier = Modifier.weight(1f),
-                ) { protocol = Protocol.ANTHROPIC }
+                    title = "OpenAI Responses（grok 等）",
+                    subtitle = "OpenAI 原生 /v1/responses",
+                    selected = protocol == Protocol.RESPONSES,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { protocol = Protocol.RESPONSES }
             }
 
             Spacer(Modifier.height(16.dp))
@@ -412,6 +423,7 @@ fun ProviderEditScreen(
                                     contextWindow = DEFAULT_CONTEXT_WINDOW,
                                     maxOutput = DEFAULT_MAX_OUTPUT,
                                     temperature = DEFAULT_TEMPERATURE,
+                                    supportsVision = false,
                                     exists = false,
                                 )
                             )
@@ -454,6 +466,7 @@ fun ProviderEditScreen(
                             contextWindow = prev?.contextWindow ?: guessWindow(id),
                             maxOutput = prev?.maxOutput ?: DEFAULT_MAX_OUTPUT,
                             temperature = prev?.temperature ?: DEFAULT_TEMPERATURE,
+                            supportsVision = prev?.supportsVision ?: false,
                             exists = prev != null,
                         )
                     )
@@ -791,6 +804,7 @@ private fun ModelDetailSheet(
     var maxOutput by remember { mutableStateOf(row.maxOutput) }
     var temperature by remember { mutableStateOf(row.temperature) }
     var enabled by remember { mutableStateOf(row.selected) }
+    var supportsVision by remember { mutableStateOf(row.supportsVision) }
     var ctxText by remember { mutableStateOf(row.contextWindow.toString()) }
     var outText by remember { mutableStateOf(row.maxOutput.toString()) }
 
@@ -983,6 +997,45 @@ private fun ModelDetailSheet(
                 }
             }
 
+            // 多模态开关：勾选后聊天里才允许给该模型附加图片
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(ext.surfaceElevated)
+                    .clickable { supportsVision = !supportsVision }
+                    .padding(horizontal = 13.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("支持图片输入（多模态）", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+                Spacer(Modifier.weight(1f))
+                Box(
+                    Modifier
+                        .size(19.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (supportsVision) MaterialTheme.colorScheme.primary else ext.muted.copy(alpha = 0.2f)
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (supportsVision) {
+                        Icon(
+                            Icons.Rounded.Check, null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "开启后聊天输入框才允许给该模型附加图片；图片会压缩后以 Base64 内联在请求里，不上传服务器",
+                fontSize = 10.5.sp,
+                color = ext.muted.copy(alpha = 0.75f),
+                lineHeight = 14.sp,
+            )
+
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 Box(
@@ -1012,6 +1065,7 @@ private fun ModelDetailSheet(
                                     maxOutput = maxOutput,
                                     temperature = temperature,
                                     selected = enabled,
+                                    supportsVision = supportsVision,
                                     exists = true,
                                 )
                             )
@@ -1030,25 +1084,10 @@ private fun ModelDetailSheet(
     }
 }
 
-/** 根据模型名猜上下文窗口，减少手动配置 */
-private fun guessWindow(modelId: String): Int {
-    val id = modelId.lowercase()
-    return when {
-        "claude" in id && ("3-7" in id || "sonnet-4" in id || "opus-4" in id) -> 200_000
-        "claude" in id -> 200_000
-        "gemini-1.5" in id || "gemini-2" in id -> 1_000_000
-        "gpt-4.1" in id || "gpt-4o" in id -> 128_000
-        "gpt-4" in id -> 128_000
-        "o1" in id || "o3" in id || "o4" in id -> 200_000
-        "deepseek" in id -> 128_000
-        "qwen" in id && "long" in id -> 1_000_000
-        "qwen" in id -> 128_000
-        "glm-4" in id -> 128_000
-        "kimi" in id || "moonshot" in id -> 128_000
-        "doubao" in id -> 128_000
-        "llama" in id && "3.1" in id -> 128_000
-        "mistral" in id -> 32_000
-        "yi-" in id -> 200_000
-        else -> DEFAULT_CONTEXT_WINDOW
-    }
-}
+/**
+ * 新模型的默认上下文窗口统一为 1M。
+ * 早期版本按模型名猜 128K/200K，但中转站实际窗口各不相同，
+ * 用户普遍希望先按最大窗口配置，再按需调小，因此不再猜测。
+ */
+@Suppress("UNUSED_PARAMETER")
+private fun guessWindow(modelId: String): Int = DEFAULT_CONTEXT_WINDOW

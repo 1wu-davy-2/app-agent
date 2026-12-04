@@ -38,9 +38,13 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -66,6 +70,16 @@ import com.mindisle.app.ui.screens.SkillsScreen
 import com.mindisle.app.ui.theme.LocalExtendedColors
 import com.mindisle.app.vm.AppViewModel
 
+/**
+ * 当前页面是否有弹层需要优先消费系统返回键。
+ * 由页面写入 owner + consumed，RootScreen 只在无人消费时才 pop 栈。
+ */
+data class BackConsumed(val owner: String, val consumed: Boolean)
+
+val LocalBackConsumed = compositionLocalOf<MutableState<BackConsumed>> {
+    mutableStateOf(BackConsumed("", false))
+}
+
 sealed interface Screen {
     /** 带底部导航的主容器 */
     data object Tabs : Screen
@@ -90,12 +104,22 @@ fun RootScreen(vm: AppViewModel) {
     val current = stack.last()
     val toast by vm.toast.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    val backConsumed = remember { mutableStateOf(BackConsumed("", false)) }
+    // Tab 状态放在 RootScreen（不会被 AnimatedContent 销毁），
+    // 否则从任意 Tab 进入详情页再返回，Tab 会丢失并重置为「对话」
+    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
 
-    fun push(s: Screen) { stack.add(s) }
-    fun pop() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
+    fun push(s: Screen) {
+        backConsumed.value = BackConsumed("", false)
+        stack.add(s)
+    }
+    fun pop() {
+        backConsumed.value = BackConsumed("", false)
+        if (stack.size > 1) stack.removeAt(stack.lastIndex)
+    }
 
-    // 系统返回键：栈深 > 1 时逐层回退，栈底（Tabs）时交回系统 → 退出 App
-    BackHandler(enabled = stack.size > 1) { pop() }
+    // 系统返回键：先让页面内弹层消费；无人消费且栈深 > 1 时逐层回退
+    BackHandler(enabled = stack.size > 1 && !backConsumed.value.consumed) { pop() }
 
     LaunchedEffect(toast) {
         toast?.let {
@@ -105,6 +129,7 @@ fun RootScreen(vm: AppViewModel) {
     }
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+      CompositionLocalProvider(LocalBackConsumed provides backConsumed) {
         AnimatedContent(
             targetState = current,
             transitionSpec = {
@@ -119,6 +144,8 @@ fun RootScreen(vm: AppViewModel) {
             when (screen) {
                 is Screen.Tabs -> TabsScreen(
                     vm = vm,
+                    tabIndex = tabIndex,
+                    onTabChange = { tabIndex = it },
                     onOpenChat = { push(Screen.Chat(it)) },
                     onOpenProviders = { push(Screen.Providers) },
                     onOpenImport = { push(Screen.Import) },
@@ -154,13 +181,15 @@ fun RootScreen(vm: AppViewModel) {
                 is Screen.Import -> ImportScreen(
                     vm = vm,
                     onBack = { pop() },
+                    // 回到导入前的来源页，再进入新对话：返回键可逐级回到上一级，不清空栈
                     onImported = { cid ->
-                        while (stack.size > 1) stack.removeAt(stack.lastIndex)
+                        pop()
                         push(Screen.Chat(cid))
                     },
                 )
             }
         }
+      }
 
         SnackbarHost(
             hostState = snackbar,
@@ -183,13 +212,14 @@ fun RootScreen(vm: AppViewModel) {
 @Composable
 private fun TabsScreen(
     vm: AppViewModel,
+    tabIndex: Int,
+    onTabChange: (Int) -> Unit,
     onOpenChat: (String) -> Unit,
     onOpenProviders: () -> Unit,
     onOpenImport: () -> Unit,
     onEditRole: (String?) -> Unit,
     onEditSkill: (String?) -> Unit,
 ) {
-    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     val tab = Tab.entries[tabIndex]
 
     Column(Modifier.fillMaxSize()) {
@@ -214,15 +244,15 @@ private fun TabsScreen(
                     vm = vm,
                     onBack = null,
                     onOpenProviders = onOpenProviders,
-                    onOpenRoles = { tabIndex = Tab.ROLES.ordinal },
-                    onOpenSkills = { tabIndex = Tab.SKILLS.ordinal },
+                    onOpenRoles = { onTabChange(Tab.ROLES.ordinal) },
+                    onOpenSkills = { onTabChange(Tab.SKILLS.ordinal) },
                     onOpenImport = onOpenImport,
                 )
             }
         }
         BottomBar(
             selected = tabIndex,
-            onSelect = { tabIndex = it },
+            onSelect = onTabChange,
         )
     }
 }

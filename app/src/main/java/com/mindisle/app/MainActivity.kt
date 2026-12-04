@@ -1,5 +1,6 @@
 package com.mindisle.app
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -19,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,10 +30,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mindisle.app.data.model.StoreRoot
 import com.mindisle.app.ui.RootScreen
 import com.mindisle.app.ui.theme.MindIsleTheme
+import com.mindisle.app.ui.theme.resolveMindIsleDarkTheme
 import com.mindisle.app.util.CrashLogger
 import com.mindisle.app.vm.AppViewModel
 
@@ -48,6 +53,11 @@ class MainActivity : ComponentActivity() {
             val root by vm.root.collectAsState(initial = StoreRoot())
             var showCrash by remember { mutableStateOf(lastCrash != null) }
 
+            // OriginOS 对 enableEdgeToEdge() 的默认图标色推导与原生不一致，
+            // 且应用内可强制深浅色，因此按实际生效的主题同步一次系统栏图标。
+            val dark = resolveMindIsleDarkTheme(root.settings.themeMode)
+            LaunchedEffect(dark) { syncSystemBars(dark) }
+
             MindIsleTheme(
                 themeMode = root.settings.themeMode,
                 accent = root.settings.accent,
@@ -59,6 +69,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * 与 enableEdgeToEdge() 配合：确保 OriginOS / 手势导航下内容延伸到系统栏区域，
+     * 并按应用实际深浅色设置状态栏与手势条图标明暗，避免白底白字或黑底黑字。
+     */
+    private fun syncSystemBars(dark: Boolean) {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
         }
     }
 }

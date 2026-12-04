@@ -106,7 +106,11 @@ fun ProvidersScreen(
                                 Text(p.name, style = MaterialTheme.typography.titleLarge)
                                 Spacer(Modifier.width(8.dp))
                                 Pill(
-                                    if (p.protocol == Protocol.ANTHROPIC) "Anthropic" else "OpenAI",
+                                    when (p.protocol) {
+                                        Protocol.ANTHROPIC -> "Anthropic"
+                                        Protocol.RESPONSES -> "Responses"
+                                        else -> "OpenAI"
+                                    },
                                     color = MaterialTheme.colorScheme.primary,
                                     filled = true,
                                 )

@@ -3,9 +3,10 @@ package com.mindisle.app.data.model
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
-/** 协议类型：OpenAI 兼容 / Anthropic 原生 */
+/** 协议类型：OpenAI 兼容 / OpenAI Responses API / Anthropic 原生 */
 object Protocol {
     const val OPENAI = "openai"
+    const val RESPONSES = "responses"
     const val ANTHROPIC = "anthropic"
 }
 
@@ -15,9 +16,9 @@ data class ModelConfig(
     /** 真实 model 名称，如 gpt-4o / claude-sonnet-4-20250514 */
     val modelId: String,
     val displayName: String = "",
-    /** 上下文窗口，支持 1M 等大窗口 */
-    val contextWindow: Int = 128_000,
-    val maxOutputTokens: Int = 4096,
+    /** 上下文窗口，默认 1M 大窗口 */
+    val contextWindow: Int = 1_000_000,
+    val maxOutputTokens: Int = 65_536,
     val temperature: Float = 0.8f,
     val topP: Float = 0.95f,
     val enabled: Boolean = true,
@@ -99,6 +100,9 @@ data class StoreRoot(
 /** 一条待发送给模型的消息 */
 data class ChatTurn(val role: String, val content: String)
 
+/** 一张待发送的图片：base64 不含 data: 前缀 */
+data class ImagePart(val mimeType: String, val base64: String)
+
 data class ChatRequest(
     val protocol: String,
     val baseUrl: String,
@@ -110,6 +114,8 @@ data class ChatRequest(
     val topP: Float,
     val maxTokens: Int,
     val extraHeaders: Map<String, String> = emptyMap(),
+    /** 随最后一条 user 消息一起内联发送的图片（Base64，不上传服务器） */
+    val images: List<ImagePart> = emptyList(),
 )
 
 sealed interface StreamEvent {

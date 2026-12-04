@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +41,24 @@ val LocalExtendedColors = staticCompositionLocalOf {
         surfaceSunken = Color.Unspecified, muted = Color.Unspecified,
         danger = Color.Unspecified, success = Color.Unspecified,
     )
+}
+
+/**
+ * OriginOS 等国产 ROM 的“字体大小”可把 fontScale 拉到 1.3 以上，
+ * 而本应用大量固定高度的列表项 / 气泡会因此截断。
+ * sp 本身仍跟随系统，这里只设置上限，保留小字号与系统缩放能力。
+ */
+private const val MAX_FONT_SCALE = 1.2f
+
+/** 统一深浅色判定，供主题与系统栏图标颜色共用 */
+@Composable
+fun resolveMindIsleDarkTheme(themeMode: String): Boolean {
+    val systemDark = isSystemInDarkTheme()
+    return when (themeMode) {
+        "light" -> false
+        "dark" -> true
+        else -> systemDark
+    }
 }
 
 private val AppTypography = Typography(
@@ -95,11 +114,12 @@ fun MindIsleTheme(
     accent: String = "violet",
     content: @Composable () -> Unit,
 ) {
-    val systemDark = isSystemInDarkTheme()
-    val dark = when (themeMode) {
-        "light" -> false
-        "dark" -> true
-        else -> systemDark
+    val dark = resolveMindIsleDarkTheme(themeMode)
+    val density = LocalDensity.current
+    val safeDensity = if (density.fontScale > MAX_FONT_SCALE) {
+        androidx.compose.ui.unit.Density(density.density, MAX_FONT_SCALE)
+    } else {
+        density
     }
     val pal = accentPalette(Accent.of(accent), dark)
 
@@ -172,7 +192,10 @@ fun MindIsleTheme(
         success = if (dark) Color(0xFF7FD9A8) else Color(0xFF2E7D53),
     )
 
-    CompositionLocalProvider(LocalExtendedColors provides ext) {
+    CompositionLocalProvider(
+        LocalExtendedColors provides ext,
+        LocalDensity provides safeDensity,
+    ) {
         MaterialTheme(
             colorScheme = scheme,
             typography = AppTypography,

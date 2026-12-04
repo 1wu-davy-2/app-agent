@@ -79,7 +79,7 @@ interface MessageDao {
 
 @Database(
     entities = [ConversationEntity::class, MessageEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -96,6 +96,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v2 → v3：messages 增加 durationMs（AI 回复耗时） */
+        private val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN durationMs INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -103,7 +110,9 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    // 提供 v1→v2、v2→v3 全链路，Room 会自动串联老库升级，不丢数据
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
