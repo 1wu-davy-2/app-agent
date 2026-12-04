@@ -1,0 +1,341 @@
+package com.mindisle.app.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ColorLens
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mindisle.app.BuildConfig
+import com.mindisle.app.ui.components.HairlineDivider
+import com.mindisle.app.ui.components.SectionLabel
+import com.mindisle.app.ui.components.SettingRow
+import com.mindisle.app.ui.components.SurfaceCard
+import com.mindisle.app.ui.theme.Accent
+import com.mindisle.app.ui.theme.LocalExtendedColors
+import com.mindisle.app.vm.AppViewModel
+
+@Composable
+fun SettingsScreen(
+    vm: AppViewModel,
+    onBack: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenRoles: () -> Unit,
+    onOpenSkills: () -> Unit,
+    onOpenImport: () -> Unit,
+) {
+    val ext = LocalExtendedColors.current
+    val root by vm.root.collectAsStateWithLifecycle()
+    val s = root.settings
+
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        TopBar("设置", onBack)
+
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 40.dp),
+        ) {
+            item {
+                SectionLabel("模型")
+                SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
+                    Column {
+                        SettingRow(
+                            title = "服务商与模型",
+                            subtitle = buildString {
+                                val p = root.providers.size
+                                val m = root.providers.sumOf { it.models.size }
+                                append(if (p == 0) "未配置，点此添加" else "$p 个服务商 · $m 个模型")
+                            },
+                            icon = Icons.Rounded.SmartToy,
+                            onClick = onOpenProviders,
+                            trailing = { Chevron() },
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "上下文用量提示",
+                            subtitle = "在输入框上方显示当前 token 估算",
+                            icon = Icons.Rounded.AutoAwesome,
+                            trailing = {
+                                Switch(
+                                    checked = s.showTokenMeter,
+                                    onCheckedChange = { v -> vm.updateSettings { it.copy(showTokenMeter = v) } },
+                                    colors = switchColors(),
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+
+            item {
+                SectionLabel("对话")
+                SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
+                    Column {
+                        SettingRow(
+                            title = "角色",
+                            subtitle = "${root.roles.size} 个角色，可自定义提示词与开场白",
+                            icon = Icons.Rounded.Person,
+                            onClick = onOpenRoles,
+                            trailing = { Chevron() },
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "技能",
+                            subtitle = "${root.skills.count { it.enabled }} 个已启用 · ${root.skills.size} 个总计",
+                            icon = Icons.Rounded.AutoAwesome,
+                            onClick = onOpenSkills,
+                            trailing = { Chevron() },
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "导入历史聊天",
+                            subtitle = "ChatGPT 导出文件 / JSON / Markdown",
+                            icon = Icons.Rounded.Download,
+                            onClick = onOpenImport,
+                            trailing = { Chevron() },
+                        )
+                    }
+                }
+            }
+
+            item {
+                SectionLabel("外观")
+                SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
+                    Column {
+                        SettingRow(
+                            title = "主题",
+                            subtitle = when (s.themeMode) {
+                                "light" -> "浅色"
+                                "dark" -> "深色"
+                                else -> "跟随系统"
+                            },
+                            icon = Icons.Rounded.DarkMode,
+                        )
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf("system" to "跟随", "light" to "浅色", "dark" to "深色").forEach { (k, label) ->
+                                val on = s.themeMode == k
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (on) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                            else ext.surfaceElevated
+                                        )
+                                        .clickable { vm.updateSettings { it.copy(themeMode = k) } },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        label,
+                                        fontSize = 12.5.sp,
+                                        color = if (on) MaterialTheme.colorScheme.primary else ext.muted,
+                                        fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
+                                    )
+                                }
+                            }
+                        }
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "强调色",
+                            icon = Icons.Rounded.ColorLens,
+                        )
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Accent.entries.forEach { a ->
+                                val on = s.accent == a.key
+                                val pal = com.mindisle.app.ui.theme.accentPalette(a, false)
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Box(
+                                        Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .background(pal.primary)
+                                            .then(
+                                                if (on) Modifier.border(
+                                                    2.5.dp,
+                                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
+                                                    CircleShape
+                                                ) else Modifier
+                                            )
+                                            .clickable { vm.updateSettings { it.copy(accent = a.key) } },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (on) Text("✓", fontSize = 15.sp, color = pal.onPrimary)
+                                    }
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(a.label, fontSize = 10.sp, color = ext.muted)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                SectionLabel("行为")
+                SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
+                    Column {
+                        SettingRow(
+                            title = "流式输出",
+                            subtitle = "逐字显示回复，关闭则一次性返回",
+                            trailing = {
+                                Switch(
+                                    checked = s.streaming,
+                                    onCheckedChange = { v -> vm.updateSettings { it.copy(streaming = v) } },
+                                    colors = switchColors(),
+                                )
+                            },
+                        )
+                        HairlineDivider(indent = 16)
+                        SettingRow(
+                            title = "触感反馈",
+                            subtitle = "操作时的轻微震动",
+                            trailing = {
+                                Switch(
+                                    checked = s.haptics,
+                                    onCheckedChange = { v -> vm.updateSettings { it.copy(haptics = v) } },
+                                    colors = switchColors(),
+                                )
+                            },
+                        )
+                        HairlineDivider(indent = 16)
+                        SettingRow(
+                            title = "历史上下文占比",
+                            subtitle = "占模型窗口的 ${(s.historyBudgetRatio * 100).toInt()}%，超出自动裁剪最早消息",
+                        )
+                        androidx.compose.material3.Slider(
+                            value = s.historyBudgetRatio,
+                            onValueChange = { v -> vm.updateSettings { it.copy(historyBudgetRatio = v) } },
+                            valueRange = 0.2f..0.85f,
+                            steps = 12,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+            }
+
+            item {
+                SectionLabel("关于")
+                SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
+                    Column {
+                        SettingRow(
+                            title = "版本",
+                            subtitle = "心屿 ${BuildConfig.VERSION_NAME}（debug）",
+                            icon = Icons.Rounded.Info,
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "数据存储",
+                            subtitle = "所有对话仅保存在本机，API Key 由系统 Keystore 加密",
+                            icon = Icons.Rounded.Info,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text(
+                    "自用版本 · 不上传任何数据",
+                    fontSize = 11.sp,
+                    color = ext.muted.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                )
+                Spacer(Modifier.height(30.dp))
+            }
+        }
+    }
+}
+
+@Composable
+fun TopBar(title: String, onBack: () -> Unit, trailing: @Composable (() -> Unit)? = null) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 6.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.AutoMirrored.Rounded.ArrowBack, "返回",
+            tint = MaterialTheme.colorScheme.onBackground,
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable { onBack() }
+                .padding(10.dp)
+                .size(21.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            title,
+            style = MaterialTheme.typography.headlineSmall,
+            color = MaterialTheme.colorScheme.onBackground,
+            modifier = Modifier.weight(1f),
+        )
+        trailing?.invoke()
+    }
+    HairlineDivider()
+}
+
+@Composable
+fun Chevron() {
+    Icon(
+        Icons.AutoMirrored.Rounded.KeyboardArrowRight, null,
+        tint = LocalExtendedColors.current.muted.copy(alpha = 0.6f),
+        modifier = Modifier.size(18.dp),
+    )
+}
+
+@Composable
+fun switchColors() = SwitchDefaults.colors(
+    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+    checkedTrackColor = MaterialTheme.colorScheme.primary,
+    uncheckedThumbColor = LocalExtendedColors.current.muted,
+    uncheckedTrackColor = LocalExtendedColors.current.muted.copy(alpha = 0.2f),
+    uncheckedBorderColor = Color.Transparent,
+)

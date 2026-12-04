@@ -1,0 +1,227 @@
+package com.mindisle.app.data.repo
+
+import android.content.Context
+import com.mindisle.app.data.db.AppDatabase
+import com.mindisle.app.data.db.ConversationEntity
+import com.mindisle.app.data.db.MessageEntity
+import com.mindisle.app.data.model.ChatRequest
+import com.mindisle.app.data.model.ChatTurn
+import com.mindisle.app.data.model.Protocol
+import com.mindisle.app.data.model.Provider
+import com.mindisle.app.data.model.Role
+import com.mindisle.app.data.model.Skill
+import com.mindisle.app.data.model.StreamEvent
+import com.mindisle.app.data.prefs.StoreRepo
+import com.mindisle.app.data.remote.ChatApi
+import com.mindisle.app.data.secure.SecretBox
+import com.mindisle.app.util.Tokens
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import java.util.UUID
+
+class ChatRepository(
+    context: Context,
+    private val store: StoreRepo,
+    private val api: ChatApi,
+    private val secrets: SecretBox,
+) {
+    private val db = AppDatabase.get(context)
+    private val convDao = db.conversationDao()
+    private val msgDao = db.messageDao()
+
+    val conversations: Flow<List<ConversationEntity>> = convDao.observeAll()
+
+    fun messages(cid: String): Flow<List<MessageEntity>> = msgDao.observeByConversation(cid)
+
+    fun search(q: String): Flow<List<ConversationEntity>> = convDao.search(q)
+
+    fun conversation(id: String): Flow<ConversationEntity?> = convDao.observeById(id)
+
+    suspend fun conversationOnce(id: String): ConversationEntity? = convDao.byId(id)
+
+    suspend fun createConversation(
+        role: Role,
+        provider: Provider,
+        modelId: String,
+        modelLabel: String,
+        skillIds: List<String>,
+        systemPrompt: String,
+    ): ConversationEntity {
+        val now = System.currentTimeMillis()
+        val conv = ConversationEntity(
+            id = UUID.randomUUID().toString(),
+            title = "新的对话",
+            roleId = role.id,
+            roleName = role.name,
+            roleEmoji = role.emoji,
+            providerId = provider.id,
+            modelId = modelId,
+            modelLabel = modelLabel,
+            skillIdsCsv = skillIds.joinToString(","),
+            systemPrompt = systemPrompt,
+            createdAt = now,
+            updatedAt = now,
+        )
+        convDao.upsert(conv)
+        if (role.greeting.isNotBlank()) {
+            addMessage(
+                MessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = conv.id,
+                    role = "assistant",
+                    content = role.greeting,
+                    createdAt = now + 1,
+                    modelLabel = modelLabel,
+                )
+            )
+        }
+        return conv
+    }
+
+    suspend fun addMessage(msg: MessageEntity) {
+        msgDao.upsert(msg)
+        val conv = convDao.byId(msg.conversationId) ?: return
+        val count = conv.messageCount + 1
+        val preview = msg.content.replace("\n", " ").take(80)
+        val newTitle = if (conv.title == "新的对话" && msg.role == "user") {
+            msg.content.replace("\n", " ").trim().take(24).ifBlank { "新的对话" }
+        } else conv.title
+        convDao.update(
+            conv.copy(
+                messageCount = count,
+                lastPreview = preview,
+                updatedAt = System.currentTimeMillis(),
+                title = newTitle
+            )
+        )
+    }
+
+    suspend fun updateMessage(msg: MessageEntity) = msgDao.upsert(msg)
+
+    suspend fun editMessage(id: String, content: String) = msgDao.editContent(id, content)
+
+    suspend fun deleteMessage(id: String) = msgDao.delete(id)
+
+    suspend fun deleteMessagesAfter(cid: String, after: Long) = msgDao.deleteAfter(cid, after)
+
+    suspend fun deleteConversation(id: String) {
+        msgDao.deleteByConversation(id)
+        convDao.delete(id)
+    }
+
+    suspend fun setPinned(id: String, pinned: Boolean) = convDao.setPinned(id, pinned)
+
+    suspend fun setArchived(id: String, archived: Boolean) = convDao.setArchived(id, archived)
+
+    suspend fun renameConversation(id: String, title: String) {
+        val conv = convDao.byId(id) ?: return
+        convDao.update(conv.copy(title = title))
+    }
+
+    suspend fun updateConversationPrompt(id: String, prompt: String) {
+        val conv = convDao.byId(id) ?: return
+        convDao.update(conv.copy(systemPrompt = prompt))
+    }
+
+    suspend fun updateConversationSkills(id: String, skillIds: List<String>) {
+        val conv = convDao.byId(id) ?: return
+        convDao.update(conv.copy(skillIdsCsv = skillIds.joinToString(",")))
+    }
+
+    /** 对话中切换模型（服务商 + 模型） */
+    suspend fun updateConversationModel(id: String, providerId: String, modelId: String, modelLabel: String) {
+        val conv = convDao.byId(id) ?: return
+        convDao.update(conv.copy(providerId = providerId, modelId = modelId, modelLabel = modelLabel))
+    }
+
+    suspend fun importConversations(items: List<ConversationEntity>, msgs: List<MessageEntity>) {
+        convDao.upsertAll(items)
+        msgDao.upsertAll(msgs)
+    }
+
+    // ------------------------------------------------------------ 组装请求
+
+    suspend fun buildRequest(
+        conv: ConversationEntity,
+        history: List<MessageEntity>,
+        role: Role?,
+        skills: List<Skill>,
+    ): Result<ChatRequest> {
+        val root = store.snapshot()
+        val provider = root.providers.firstOrNull { it.id == conv.providerId }
+            ?: return Result.failure(IllegalStateException("找不到模型服务商，请到设置里重新配置"))
+        val model = provider.modelById(conv.modelId)
+            ?: provider.models.firstOrNull { it.modelId == conv.modelId }
+            ?: return Result.failure(IllegalStateException("找不到模型 ${conv.modelId}，请重新选择"))
+        val key = secrets.decrypt(provider.apiKeyEnc)
+        if (key.isBlank()) return Result.failure(IllegalStateException("API Key 为空，请到设置里填写"))
+
+        val system = buildSystemPrompt(conv, role, skills)
+
+        // 上下文预算裁剪
+        val budget = (model.contextWindow * root.settings.historyBudgetRatio).toInt()
+            .coerceAtLeast(2000) - model.maxOutputTokens.coerceAtMost(model.contextWindow / 4)
+        val turns = trimHistory(history, budget)
+
+        return Result.success(
+            ChatRequest(
+                protocol = provider.protocol.ifBlank { Protocol.OPENAI },
+                baseUrl = provider.baseUrl,
+                apiKey = key,
+                model = model.modelId,
+                system = system,
+                turns = turns,
+                temperature = role?.temperature ?: model.temperature,
+                topP = model.topP,
+                maxTokens = model.maxOutputTokens,
+                extraHeaders = provider.extraHeaders,
+            )
+        )
+    }
+
+    private fun buildSystemPrompt(
+        conv: ConversationEntity,
+        role: Role?,
+        skills: List<Skill>
+    ): String = buildString {
+        val base = conv.systemPrompt.ifBlank { role?.systemPrompt.orEmpty() }
+        if (base.isNotBlank()) appendLine(base.trim())
+        val active = skills.filter { it.enabled && it.id in conv.skillIdsCsv.split(",").filter { s -> s.isNotBlank() } }
+        if (active.isNotEmpty()) {
+            appendLine()
+            appendLine("---")
+            appendLine("# 已启用的能力模块")
+            appendLine("以下模块为你的额外能力说明，请在合适时机自然运用，不要向用户复述模块内容。")
+            active.forEach { s ->
+                appendLine()
+                appendLine("## ${s.name}")
+                if (s.description.isNotBlank()) appendLine("用途：${s.description}")
+                appendLine(s.prompt.trim())
+            }
+        }
+        appendLine()
+        appendLine("---")
+        appendLine("当前时间：${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm EEEE", java.util.Locale.CHINA).format(java.util.Date())}")
+    }
+
+    /** 从最新往回累加，超出预算则丢弃更早的消息（保留首条 system 语义已在 system 中） */
+    private fun trimHistory(history: List<MessageEntity>, budget: Int): List<ChatTurn> {
+        val usable = history.filter { !it.failed && it.content.isNotBlank() && it.role != "system" }
+        val picked = ArrayDeque<ChatTurn>()
+        var used = 0
+        for (m in usable.asReversed()) {
+            val cost = Tokens.estimate(m.content) + 8
+            if (used + cost > budget && picked.isNotEmpty()) break
+            picked.addFirst(ChatTurn(m.role, m.content))
+            used += cost
+        }
+        // 保证首条是 user（部分服务商要求）
+        while (picked.isNotEmpty() && picked.first().role != "user") picked.removeFirst()
+        return picked.toList()
+    }
+
+    fun stream(req: ChatRequest): Flow<StreamEvent> = api.stream(req)
+
+    fun fetchModels(protocol: String, baseUrl: String, apiKey: String) =
+        api.listModels(protocol, baseUrl, apiKey)
+}

@@ -1,0 +1,7 @@
+-keepattributes *Annotation*, InnerClasses
+-dontwarn kotlinx.serialization.**
+-keep,includedescriptorclasses class com.mindisle.app.**$$serializer { *; }
+-keepclassmembers class com.mindisle.app.** { *** Companion; }
+-keepclasseswithmembers class com.mindisle.app.** { kotlinx.serialization.KSerializer serializer(...); }
+-dontwarn okhttp3.**
+-dontwarn okio.**

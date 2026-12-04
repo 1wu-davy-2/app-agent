@@ -1,0 +1,47 @@
+package com.mindisle.app.data.db
+
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "conversations")
+data class ConversationEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val roleId: String,
+    val roleName: String,
+    val roleEmoji: String,
+    val providerId: String,
+    val modelId: String,
+    val modelLabel: String,
+    val skillIdsCsv: String = "",
+    val systemPrompt: String = "",
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val messageCount: Int = 0,
+    val lastPreview: String = "",
+)
+
+@Entity(
+    tableName = "messages",
+    indices = [Index("conversationId")]
+)
+data class MessageEntity(
+    @PrimaryKey val id: String,
+    val conversationId: String,
+    /** user | assistant | system */
+    val role: String,
+    val content: String,
+    val reasoning: String = "",
+    val createdAt: Long,
+    val modelLabel: String = "",
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    /** 失败标记，用于气泡上展示重试 */
+    val failed: Boolean = false,
+    val errorMessage: String = "",
+    /** 被用户手动编辑过 */
+    val edited: Boolean = false,
+)
