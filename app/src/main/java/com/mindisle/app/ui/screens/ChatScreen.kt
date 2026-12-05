@@ -19,11 +19,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Add
@@ -49,6 +52,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.ListAlt
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -156,10 +160,14 @@ fun ChatScreen(
     var showModelPicker by remember { mutableStateOf(false) }
     var showImportSheet by remember { mutableStateOf(false) }
     var openMenuId by remember { mutableStateOf<String?>(null) }
+    var showQuestionNav by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // 键盘是否弹起：键盘顶起会压缩消息区，需要重新贴底
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+    val imeVisible = WindowInsets.isImeVisible
 
     // 导入文档可用的上下文预算：留出余量给追问和历史消息
     val docModel = root.providers.firstOrNull { it.id == conv?.providerId }
@@ -175,10 +183,11 @@ fun ChatScreen(
 
     // 返回键优先级：先关闭本页弹层（Sheet / Dialog / Menu），再由 RootScreen 退栈
     val overlayOpen = showSettingsSheet || showTitleMenu || editTarget != null || deleteTarget != null ||
-        showModelPicker || showImportSheet || showAttachMenu || openMenuId != null
+        showModelPicker || showImportSheet || showAttachMenu || openMenuId != null || showQuestionNav
     val backConsumed = LocalBackConsumed.current
     BackHandler(enabled = overlayOpen) {
         when {
+            showQuestionNav -> showQuestionNav = false
             showAttachMenu -> showAttachMenu = false
             showTitleMenu -> showTitleMenu = false
             showModelPicker -> showModelPicker = false
@@ -243,12 +252,29 @@ fun ChatScreen(
         }
     }
 
-    // 自动滚动到底：流式时用瞬时滚动避免逐字动画卡顿
+    // 自动滚动到底：流式时用瞬时滚动避免逐字动画卡顿。
+    // 但只在「用户本来就贴着底部」时才跟随——否则用户上滑翻旧消息会被不断拽回来。
+    val atBottom by remember {
+        derivedStateOf {
+            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                ?: return@derivedStateOf true
+            val total = listState.layoutInfo.totalItemsCount
+            last.index >= total - 1 && last.offset + last.size <=
+                listState.layoutInfo.viewportEndOffset + 80
+        }
+    }
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
-        if (messages.isNotEmpty()) {
-            val target = (messages.size - 1).coerceAtLeast(0)
-            if (streaming) listState.scrollToItem(target)
-            else listState.animateScrollToItem(target)
+        if (messages.isEmpty()) return@LaunchedEffect
+        // 用户正在看历史消息时不打扰
+        if (!atBottom && !streaming) return@LaunchedEffect
+        val target = (messages.size - 1).coerceAtLeast(0)
+        if (streaming) listState.scrollToItem(target) else listState.animateScrollToItem(target)
+    }
+
+    // 输入框获得焦点 / 键盘弹起后，可视区变矮，需要重新贴底，否则最新消息被键盘顶出屏幕
+    LaunchedEffect(imeVisible) {
+        if (imeVisible && messages.isNotEmpty()) {
+            listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
         }
     }
 
@@ -438,6 +464,141 @@ fun ChatScreen(
                     item {
                         Row(Modifier.padding(start = 4.dp)) {
                             TypingDots(MaterialTheme.colorScheme.primary, Modifier.padding(8.dp))
+                        }
+                    }
+                }
+            }
+
+            // 上滑翻历史时，右下角浮出「回到最新」，点一下贴底
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !atBottom && messages.isNotEmpty(),
+                enter = fadeIn(tween(140)),
+                exit = fadeOut(tween(140)),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 14.dp, bottom = 14.dp),
+            ) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(MaterialTheme.colorScheme.primary)
+                        .clickable {
+                            scope.launch {
+                                listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
+                            }
+                        }
+                        .padding(horizontal = 13.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.Rounded.ArrowDownward, null,
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "回到最新",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            // 提问导航浮层：把本会话里所有用户提问列成一列，点一下跳到那条消息
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showQuestionNav,
+                enter = fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.94f),
+                exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.94f),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 10.dp, top = 6.dp),
+            ) {
+                val questions = remember(messages) {
+                    messages.withIndex()
+                        .filter { it.value.role == "user" }
+                        .map { it.index to it.value }
+                }
+                Column(
+                    Modifier
+                        .widthIn(max = 280.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .padding(vertical = 6.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp, top = 4.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "提问导航",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ext.muted,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            "${questions.size} 条",
+                            fontSize = 10.sp,
+                            color = ext.muted.copy(alpha = 0.7f),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            Icons.Rounded.Close, "关闭",
+                            tint = ext.muted,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { showQuestionNav = false }
+                                .padding(5.dp)
+                                .size(14.dp),
+                        )
+                    }
+                    if (questions.isEmpty()) {
+                        Text(
+                            "还没有提问",
+                            fontSize = 11.5.sp,
+                            color = ext.muted,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    } else {
+                        LazyColumn(
+                            Modifier.heightIn(max = 340.dp),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                start = 8.dp, end = 8.dp, bottom = 4.dp
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                        ) {
+                            items(questions, key = { it.second.id }) { (index, m) ->
+                                val label = m.content.replace("\n", " ").trim()
+                                    .ifBlank { m.sourceLabel.ifBlank { "（空消息）" } }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            showQuestionNav = false
+                                            scope.launch { listState.animateScrollToItem(index) }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (m.sourceLabel.isNotBlank()) {
+                                        Icon(
+                                            Icons.Rounded.Description, null,
+                                            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                    }
+                                    Text(
+                                        label,
+                                        fontSize = 11.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -655,6 +816,11 @@ fun ChatScreen(
         onDismissRequest = { showTitleMenu = false },
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
+        DropdownMenuItem(
+            text = { Text("提问导航") },
+            leadingIcon = { Icon(Icons.Rounded.ListAlt, null, Modifier.size(18.dp)) },
+            onClick = { showTitleMenu = false; showQuestionNav = true },
+        )
         DropdownMenuItem(
             text = { Text("编辑系统提示词") },
             onClick = { showTitleMenu = false; showSettingsSheet = true },

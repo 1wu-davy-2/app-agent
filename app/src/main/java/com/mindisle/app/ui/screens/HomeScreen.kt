@@ -452,11 +452,25 @@ private fun RolePickerSheet(
     val root by vm.root.collectAsStateWithLifecycle()
 
     var selectedRole by remember { mutableStateOf(roles.firstOrNull()) }
+    // 优先用「服务商与模型」里钦点的默认模型；没设过才回退到第一个可用模型
+    val prefProviderId = root.settings.defaultProviderId
+    val prefModelId = root.settings.defaultModelId
     var selectedProvider by remember {
-        mutableStateOf(providers.firstOrNull { it.models.isNotEmpty() } ?: providers.firstOrNull())
+        mutableStateOf(
+            providers.firstOrNull { it.id == prefProviderId && it.models.isNotEmpty() }
+                ?: providers.firstOrNull { it.models.isNotEmpty() }
+                ?: providers.firstOrNull()
+        )
     }
     var selectedModelId by remember {
-        mutableStateOf(selectedProvider?.models?.firstOrNull()?.id ?: "")
+        mutableStateOf(
+            selectedProvider?.models
+                ?.firstOrNull { it.id == prefModelId && selectedProvider?.id == prefProviderId }
+                ?.id
+                ?: selectedProvider?.models?.firstOrNull { it.enabled }?.id
+                ?: selectedProvider?.models?.firstOrNull()?.id
+                ?: ""
+        )
     }
     var selectedSkills by remember { mutableStateOf(setOf<String>()) }
 
