@@ -26,8 +26,10 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +38,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,6 +70,25 @@ fun SettingsScreen(
     val ext = LocalExtendedColors.current
     val root by vm.root.collectAsStateWithLifecycle()
     val s = root.settings
+    var showVoicePicker by remember { mutableStateOf(false) }
+    val previewingVoiceId by vm.previewingVoiceId.collectAsStateWithLifecycle()
+
+    if (showVoicePicker) {
+        com.mindisle.app.ui.components.VoicePickerSheet(
+            selectedId = s.voiceId,
+            previewingId = previewingVoiceId,
+            onSelect = { v ->
+                vm.updateSettings { it.copy(voiceId = v.id) }
+                showVoicePicker = false
+                vm.previewVoice(v.id)
+            },
+            onPreview = { v -> vm.previewVoice(v.id) },
+            onDismiss = {
+                vm.stopSpeaking()
+                showVoicePicker = false
+            },
+        )
+    }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         TopBar("设置", onBack, large = onBack == null)
@@ -220,6 +244,77 @@ fun SettingsScreen(
             }
 
             item {
+                SectionLabel("语音朗读")
+                SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
+                    Column {
+                        SettingRow(
+                            title = "音色",
+                            subtitle = buildString {
+                                val v = com.mindisle.app.audio.Voices.byId(s.voiceId)
+                                append("${v.label} · ${v.style}")
+                            },
+                            icon = Icons.Rounded.RecordVoiceOver,
+                            onClick = { showVoicePicker = true },
+                            trailing = { Chevron() },
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "语速",
+                            subtitle = when {
+                                s.voiceSpeed < 0.95f -> "偏慢 · ${(s.voiceSpeed * 100).toInt()}%"
+                                s.voiceSpeed > 1.05f -> "偏快 · ${(s.voiceSpeed * 100).toInt()}%"
+                                else -> "正常 · 100%"
+                            },
+                        )
+                        androidx.compose.material3.Slider(
+                            value = s.voiceSpeed,
+                            onValueChange = { v -> vm.updateSettings { it.copy(voiceSpeed = v) } },
+                            valueRange = 0.7f..1.5f,
+                            steps = 7,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                        )
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 20.dp, end = 20.dp, bottom = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("0.7×", fontSize = 10.sp, color = ext.muted)
+                            Text("1.0×", fontSize = 10.sp, color = ext.muted)
+                            Text("1.5×", fontSize = 10.sp, color = ext.muted)
+                        }
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "自动朗读回复",
+                            subtitle = "AI 回复完成后自动播放语音",
+                            trailing = {
+                                Switch(
+                                    checked = s.autoSpeak,
+                                    onCheckedChange = { v -> vm.updateSettings { it.copy(autoSpeak = v) } },
+                                    colors = switchColors(),
+                                )
+                            },
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "自动朗读字数上限",
+                            subtitle = "超过 ${s.autoSpeakMaxChars} 字不自动播，可手动点喇叭",
+                        )
+                        androidx.compose.material3.Slider(
+                            value = s.autoSpeakMaxChars.toFloat(),
+                            onValueChange = { v ->
+                                vm.updateSettings { it.copy(autoSpeakMaxChars = (v / 100).toInt() * 100) }
+                            },
+                            valueRange = 200f..1500f,
+                            steps = 12,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
+            }
+
+            item {
                 SectionLabel("行为")
                 SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
                     Column {
@@ -267,6 +362,22 @@ fun SettingsScreen(
                 SectionLabel("关于")
                 SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
                     Column {
+                        SettingRow(
+                            title = "支持开发者",
+                            subtitle = if (s.rewardShownToday) "今天已提示过，明天再说"
+                            else "每天最多提醒一次，可在此关闭",
+                            icon = Icons.Rounded.Favorite,
+                            trailing = {
+                                Switch(
+                                    checked = s.rewardEnabled,
+                                    onCheckedChange = { v ->
+                                        vm.updateSettings { it.copy(rewardEnabled = v) }
+                                    },
+                                    colors = switchColors(),
+                                )
+                            },
+                        )
+                        HairlineDivider(indent = 61)
                         SettingRow(
                             title = "版本",
                             subtitle = "心屿 ${BuildConfig.VERSION_NAME}（debug）",

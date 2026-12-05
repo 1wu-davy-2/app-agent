@@ -78,13 +78,20 @@ interface MessageDao {
 }
 
 @Database(
-    entities = [ConversationEntity::class, MessageEntity::class],
-    version = 4,
+    entities = [
+        ConversationEntity::class,
+        MessageEntity::class,
+        ImageWorkEntity::class,
+        ImageTaskEntity::class,
+    ],
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
     abstract fun messageDao(): MessageDao
+    abstract fun imageWorkDao(): ImageWorkDao
+    abstract fun imageTaskDao(): ImageTaskDao
 
     companion object {
         @Volatile private var INSTANCE: AppDatabase? = null
@@ -110,6 +117,51 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v4 → v5：新增生图作品表与任务表 */
+        private val MIGRATION_4_5 = object : androidx.room.migration.Migration(4, 5) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `image_works` (
+                        `id` TEXT NOT NULL,
+                        `prompt` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `filePath` TEXT NOT NULL,
+                        `width` INTEGER NOT NULL DEFAULT 0,
+                        `height` INTEGER NOT NULL DEFAULT 0,
+                        `sizeBytes` INTEGER NOT NULL DEFAULT 0,
+                        `requestSize` TEXT NOT NULL DEFAULT '',
+                        `frameCount` INTEGER NOT NULL DEFAULT 0,
+                        `frameDurationMs` INTEGER NOT NULL DEFAULT 0,
+                        `textToImage` INTEGER NOT NULL DEFAULT 1,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_image_works_createdAt` ON `image_works` (`createdAt`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `image_tasks` (
+                        `id` TEXT NOT NULL,
+                        `prompt` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `requestSize` TEXT NOT NULL DEFAULT '',
+                        `frameCount` INTEGER NOT NULL DEFAULT 0,
+                        `frameDurationMs` INTEGER NOT NULL DEFAULT 0,
+                        `textToImage` INTEGER NOT NULL DEFAULT 1,
+                        `status` TEXT NOT NULL DEFAULT 'pending',
+                        `progress` INTEGER NOT NULL DEFAULT 0,
+                        `errorMessage` TEXT NOT NULL DEFAULT '',
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -117,8 +169,8 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    // 提供 v1→v2→v3→v4 全链路，Room 会自动串联老库升级，不丢数据
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    // 提供 v1→v2→v3→v4→v5 全链路，Room 会自动串联老库升级，不丢数据
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()
                     .build()

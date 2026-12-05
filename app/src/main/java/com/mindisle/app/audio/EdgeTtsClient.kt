@@ -1,6 +1,5 @@
 package com.mindisle.app.audio
 
-import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -11,7 +10,6 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -44,9 +42,15 @@ class EdgeTtsClient(
         private const val WSS_URL =
             "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
         private const val ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
+
+        /** 与 SecMsGec.SEC_MS_GEC_VERSION 中的版本号保持一致 */
+        private const val CHROMIUM_FULL_VERSION = "143.0.3650.75"
+        private const val CHROMIUM_MAJOR = "143"
+
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0"
+                "(KHTML, like Gecko) Chrome/$CHROMIUM_MAJOR.0.0.0 Safari/537.36 " +
+                "Edg/$CHROMIUM_MAJOR.0.0.0"
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -54,15 +58,11 @@ class EdgeTtsClient(
             .writeTimeout(30, TimeUnit.SECONDS)
             .build()
 
-        /** Sec-MS-GEC：SHA256(ticks + token)，ticks 为 100ns 单位、按 5 分钟向下取整 */
-        fun secMsGec(): String {
-            var ticks = System.currentTimeMillis() / 1000L + 11644473600L
-            ticks -= ticks % 300
-            ticks *= 10_000_000L
-            val raw = "$ticks$TRUSTED_TOKEN"
-            val md = MessageDigest.getInstance("SHA-256")
-            return md.digest(raw.toByteArray(Charsets.UTF_8))
-                .joinToString("") { "%02X".format(it) }
+        /** 随机 MUID，服务端会校验 Cookie 存在 */
+        private fun muid(): String {
+            val bytes = ByteArray(16)
+            java.security.SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
         }
     }
 
@@ -92,16 +92,19 @@ class EdgeTtsClient(
 
         val connectionId = UUID.randomUUID().toString().replace("-", "")
         val url = "$WSS_URL?TrustedClientToken=$TRUSTED_TOKEN" +
-            "&Sec-MS-GEC=${secMsGec()}" +
-            "&Sec-MS-GEC-Version=1-130.0.2849.68" +
-            "&ConnectionId=$connectionId"
+            "&ConnectionId=$connectionId" +
+            "&Sec-MS-GEC=${SecMsGec.generate()}" +
+            "&Sec-MS-GEC-Version=${SecMsGec.SEC_MS_GEC_VERSION}"
 
         val req = Request.Builder()
             .url(url)
             .header("Origin", ORIGIN)
             .header("User-Agent", USER_AGENT)
-            .header("Accept-Encoding", "gzip, deflate, br")
-            .header("Accept-Language", "zh-CN,zh;q=0.9")
+            .header("Pragma", "no-cache")
+            .header("Cache-Control", "no-cache")
+            .header("Accept-Encoding", "gzip, deflate, br, zstd")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Cookie", "muid=${muid()};")
             .build()
 
         val audio = ByteArrayOutputStream()

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Settings
@@ -89,12 +90,17 @@ sealed interface Screen {
     data class RoleEdit(val roleId: String?) : Screen
     data class SkillEdit(val skillId: String?) : Screen
     data object Import : Screen
+    /** 生图设置页 */
+    data class ImageCreate(val prompt: String = "") : Screen
+    /** 单张作品查看页 */
+    data class ImageView(val workId: String) : Screen
 }
 
 private enum class Tab(val label: String, val on: ImageVector, val off: ImageVector) {
     CHATS("对话", Icons.Rounded.ChatBubble, Icons.Outlined.ChatBubbleOutline),
     ROLES("角色", Icons.Rounded.Person, Icons.Outlined.PersonOutline),
-    SKILLS("技能", Icons.Rounded.AutoAwesome, Icons.Rounded.AutoAwesome),
+    IMAGES("生成", Icons.Rounded.AutoAwesome, Icons.Rounded.AutoAwesome),
+    SKILLS("技能", Icons.Rounded.Bolt, Icons.Rounded.Bolt),
     SETTINGS("设置", Icons.Rounded.Settings, Icons.Outlined.Settings),
 }
 
@@ -103,7 +109,10 @@ fun RootScreen(vm: AppViewModel) {
     val stack = remember { mutableStateListOf<Screen>(Screen.Tabs) }
     val current = stack.last()
     val toast by vm.toast.collectAsStateWithLifecycle()
+    val errorToast by vm.errorToast.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    // 记住哪些消息属于错误，用于给 Snackbar 上红色
+    val errorMessages = remember { mutableStateListOf<String>() }
     val backConsumed = remember { mutableStateOf(BackConsumed("", false)) }
     // Tab 状态放在 RootScreen（不会被 AnimatedContent 销毁），
     // 否则从任意 Tab 进入详情页再返回，Tab 会丢失并重置为「对话」
@@ -126,6 +135,37 @@ fun RootScreen(vm: AppViewModel) {
             snackbar.showSnackbar(it)
             vm.clearToast()
         }
+    }
+
+    LaunchedEffect(errorToast) {
+        errorToast?.let { msg ->
+            errorMessages.add(msg)
+            snackbar.showSnackbar(msg)
+            vm.clearError()
+            errorMessages.remove(msg)
+        }
+    }
+
+    // 生图完成：弹一条可点击的提示，点了直接进作品查看
+    val imageFinished by vm.imageFinished.collectAsStateWithLifecycle()
+    LaunchedEffect(imageFinished) {
+        val ev = imageFinished ?: return@LaunchedEffect
+        if (ev.isError) {
+            errorMessages.add(ev.error)
+            snackbar.showSnackbar(ev.error)
+            errorMessages.remove(ev.error)
+        } else {
+            val res = snackbar.showSnackbar(
+                message = "图片生成完成",
+                actionLabel = "查看",
+                withDismissAction = true,
+                duration = androidx.compose.material3.SnackbarDuration.Long,
+            )
+            if (res == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                push(Screen.ImageView(ev.workId))
+            }
+        }
+        vm.consumeImageFinished()
     }
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -151,6 +191,9 @@ fun RootScreen(vm: AppViewModel) {
                     onOpenImport = { push(Screen.Import) },
                     onEditRole = { push(Screen.RoleEdit(it)) },
                     onEditSkill = { push(Screen.SkillEdit(it)) },
+                    onOpenImageCreate = { push(Screen.ImageCreate()) },
+                    onOpenImageWork = { push(Screen.ImageView(it)) },
+                    onOpenImageApiKey = { push(Screen.ImageCreate("__apikey__")) },
                 )
                 is Screen.Chat -> ChatScreen(
                     vm = vm,
@@ -187,6 +230,38 @@ fun RootScreen(vm: AppViewModel) {
                         push(Screen.Chat(cid))
                     },
                 )
+                is Screen.ImageCreate -> {
+                    val settings = vm.root.collectAsStateWithLifecycle().value.settings
+                    // 用 "__apikey__" 这个特殊 prompt 标记「打开 Key 设置」
+                    if (screen.prompt == "__apikey__") {
+                        com.mindisle.app.ui.screens.ImageApiKeyScreen(
+                            vm = vm,
+                            onBack = { pop() },
+                        )
+                    } else {
+                        com.mindisle.app.ui.screens.ImageCreateScreen(
+                            initialPrompt = screen.prompt,
+                            initialGif = settings.imageLastGif,
+                            initialSize = settings.imageLastSize,
+                            initialFrameMs = settings.imageLastFrameMs,
+                            onBack = { pop() },
+                            onSubmit = { req ->
+                                vm.submitImageTask(req)
+                                // 提交后立刻回作品列表，让用户能继续或等待
+                                pop()
+                            },
+                        )
+                    }
+                }
+                is Screen.ImageView -> com.mindisle.app.ui.screens.ImageViewScreen(
+                    vm = vm,
+                    workId = screen.workId,
+                    onBack = { pop() },
+                    onReEdit = { prompt ->
+                        pop()
+                        push(Screen.ImageCreate(prompt))
+                    },
+                )
             }
         }
       }
@@ -197,11 +272,32 @@ fun RootScreen(vm: AppViewModel) {
                 .align(Alignment.BottomCenter)
                 .padding(bottom = if (current is Screen.Tabs) 108.dp else 40.dp, start = 16.dp, end = 16.dp),
         ) { data ->
+            // 错误横幅用红色，普通提示保持中性色，让"功能不可用"一眼可见
+            val isError = data.visuals.message in errorMessages
             Snackbar(
                 snackbarData = data,
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = MaterialTheme.colorScheme.onSurface,
+                containerColor = if (isError) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = if (isError) MaterialTheme.colorScheme.onError
+                else MaterialTheme.colorScheme.onSurface,
+                actionColor = if (isError) MaterialTheme.colorScheme.onError
+                else MaterialTheme.colorScheme.primary,
                 shape = MaterialTheme.shapes.medium,
+            )
+        }
+
+        // 打赏提醒：每天最多一次，频率由随机阈值控制
+        val showReward by vm.showReward.collectAsStateWithLifecycle()
+        if (showReward) {
+            com.mindisle.app.ui.components.RewardDialog(
+                onDismiss = { vm.dismissReward() },
+                onSaved = {
+                    vm.markRewardShown()
+                    vm.showToast("已保存到相册，用微信扫一扫 → 相册即可")
+                },
+                onSaveFailed = {
+                    vm.showError("保存失败，请检查相册权限")
+                },
             )
         }
     }
@@ -219,6 +315,9 @@ private fun TabsScreen(
     onOpenImport: () -> Unit,
     onEditRole: (String?) -> Unit,
     onEditSkill: (String?) -> Unit,
+    onOpenImageCreate: () -> Unit,
+    onOpenImageWork: (String) -> Unit,
+    onOpenImageApiKey: () -> Unit,
 ) {
     val tab = Tab.entries[tabIndex]
 
@@ -234,6 +333,12 @@ private fun TabsScreen(
                     vm = vm,
                     onBack = null,
                     onEdit = onEditRole,
+                )
+                Tab.IMAGES -> com.mindisle.app.ui.screens.ImageGalleryScreen(
+                    vm = vm,
+                    onCreate = onOpenImageCreate,
+                    onOpenWork = onOpenImageWork,
+                    onOpenApiKey = onOpenImageApiKey,
                 )
                 Tab.SKILLS -> SkillsScreen(
                     vm = vm,

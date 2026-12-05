@@ -3,6 +3,9 @@ package com.mindisle.app.vm
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.mindisle.app.audio.SpeechConfig
+import com.mindisle.app.audio.SpeechManager
+import com.mindisle.app.audio.Voices
 import com.mindisle.app.data.Seeds
 import com.mindisle.app.data.model.AppSettings
 import com.mindisle.app.data.model.Provider
@@ -27,6 +30,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val api = ChatApi()
     val repo = ChatRepository(app, store, api, secrets)
 
+    /** 生图仓库：任务队列 + 落盘 + 作品记录 */
+    private val imageDb = com.mindisle.app.data.db.AppDatabase.get(app)
+    val imageRepo = com.mindisle.app.data.repo.ImageRepository(app, imageDb, store, secrets)
+
+    /** 作品列表（新→旧） */
+    val imageWorks = imageRepo.works
+    /** 生成任务列表 */
+    val imageTasks = imageRepo.tasks
+    /** 有作品完成时的一次性事件，UI 收到后弹通知并消费 */
+    val imageFinished = imageRepo.finishedEvent
+
+    /** 全局语音调度器：试听与聊天朗读共用，保证同一时刻只有一个声音 */
+    val speech = SpeechManager(app)
+
+    /** 正在朗读的消息 id，null 表示空闲 */
+    private val _speakingId = MutableStateFlow<String?>(null)
+    val speakingId: StateFlow<String?> = _speakingId.asStateFlow()
+
+    /** 正在试听的音色 id，null 表示没有在试听 */
+    private val _previewingVoiceId = MutableStateFlow<String?>(null)
+    val previewingVoiceId: StateFlow<String?> = _previewingVoiceId.asStateFlow()
+
+    /** 语音功能是否已被判定为不可用（Edge 接口失效时置 true） */
+    private val _voiceUnavailable = MutableStateFlow(false)
+    val voiceUnavailable: StateFlow<Boolean> = _voiceUnavailable.asStateFlow()
+
+    init {
+        speech.onError = { msg ->
+            // 语音不可用属于"功能级"失败，用红色横幅提示而不是普通 toast
+            _voiceUnavailable.value = true
+            showError("语音暂不可用")
+            _speakingId.value = null
+            _previewingVoiceId.value = null
+        }
+        speech.onFinished = {
+            _speakingId.value = null
+            _previewingVoiceId.value = null
+        }
+    }
+
     val root: StateFlow<StoreRoot> = store.root
         .stateIn(viewModelScope, SharingStarted.Eagerly, StoreRoot())
 
@@ -35,6 +78,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _toast = MutableStateFlow<String?>(null)
     val toast: StateFlow<String?> = _toast.asStateFlow()
+
+    /** 错误提示：红色横幅，与普通 toast 区分 */
+    private val _errorToast = MutableStateFlow<String?>(null)
+    val errorToast: StateFlow<String?> = _errorToast.asStateFlow()
 
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
@@ -48,6 +95,87 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun showToast(msg: String) { _toast.value = msg }
     fun clearToast() { _toast.value = null }
+
+    fun showError(msg: String) { _errorToast.value = msg }
+    fun clearError() { _errorToast.value = null }
+
+    // ---------------------------------------------------------------- 打赏提醒
+
+    /** 是否应弹出打赏提醒（由 UI 观察，弹完调 markRewardShown） */
+    private val _showReward = MutableStateFlow(false)
+    val showReward: StateFlow<Boolean> = _showReward.asStateFlow()
+
+    /**
+     * 一轮对话完成时调用。
+     *
+     * 规则：
+     *  - 每天首次触发时随机抽一个 2–30 的阈值，当天累计轮数达到即弹一次
+     *  - 当天已弹过则不再计数
+     *  - 首次安装当天只初始化阈值、不弹（避免刚装完就被打扰）
+     */
+    fun onConversationRoundFinished() {
+        viewModelScope.launch {
+            val s = store.snapshot().settings
+            if (!s.rewardEnabled) return@launch
+            val today = todayKey()
+
+            // 首次安装：只记录日期并抽阈值，当天不弹也不计数
+            if (s.rewardDateKey == 0) {
+                store.saveSettings(
+                    s.copy(
+                        rewardDateKey = today,
+                        rewardThreshold = (2..30).random(),
+                        rewardRoundCount = 0,
+                        rewardShownToday = true,   // 今天不打扰
+                    )
+                )
+                return@launch
+            }
+
+            // 跨天：重抽阈值并清零，这一轮也计入新的一天
+            val base = if (s.rewardDateKey != today) {
+                store.saveSettings(
+                    s.copy(
+                        rewardDateKey = today,
+                        rewardThreshold = (2..30).random(),
+                        rewardRoundCount = 0,
+                        rewardShownToday = false,
+                    )
+                )
+                store.snapshot().settings
+            } else s
+
+            if (base.rewardShownToday) return@launch
+
+            val next = base.rewardRoundCount + 1
+            val hit = next >= base.rewardThreshold.coerceAtLeast(2)
+            store.saveSettings(
+                base.copy(
+                    rewardRoundCount = next,
+                    rewardShownToday = hit,
+                )
+            )
+            if (hit) _showReward.value = true
+        }
+    }
+
+    fun markRewardShown() { _showReward.value = false }
+
+    /** 关闭打赏提醒：当天不再弹 */
+    fun dismissReward() {
+        _showReward.value = false
+        viewModelScope.launch {
+            val s = store.snapshot().settings
+            store.saveSettings(s.copy(rewardShownToday = true))
+        }
+    }
+
+    private fun todayKey(): Int {
+        val c = java.util.Calendar.getInstance()
+        return c.get(java.util.Calendar.YEAR) * 10000 +
+            (c.get(java.util.Calendar.MONTH) + 1) * 100 +
+            c.get(java.util.Calendar.DAY_OF_MONTH)
+    }
 
     // ---------------------------------------------------------------- 设置
 
@@ -156,8 +284,126 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return Result.success(parsed)
     }
 
+    // ---------------------------------------------------------------- 语音
+
+    /** 按当前设置组装朗读参数 */
+    fun speechConfig(): SpeechConfig {
+        val s = root.value.settings
+        return SpeechConfig(
+            voice = Voices.byId(s.voiceId).voiceName,
+            speed = s.voiceSpeed,
+        )
+    }
+
+    /** 点气泡上的喇叭：整段朗读 */
+    fun speakMessage(messageId: String, text: String) {
+        if (_speakingId.value == messageId) {
+            stopSpeaking()
+            return
+        }
+        if (text.isBlank()) {
+            showToast("这条消息没有可朗读的内容")
+            return
+        }
+        _speakingId.value = messageId
+        speech.speak(messageId, text, speechConfig())
+    }
+
+    fun stopSpeaking() {
+        speech.cancel()
+        _speakingId.value = null
+        _previewingVoiceId.value = null
+    }
+
+    /** 设置页试听：播打包好的样音，不消耗接口 */
+    fun previewVoice(voiceId: String) {
+        // 再点一次同一个音色 = 停止
+        if (_previewingVoiceId.value == voiceId) {
+            stopSpeaking()
+            return
+        }
+        val spec = Voices.byId(voiceId)
+        val resId = voiceRawRes(spec.rawName)
+        if (resId == 0) {
+            showToast("该音色暂无试听样本")
+            return
+        }
+        _speakingId.value = null
+        _previewingVoiceId.value = voiceId
+        speech.previewVoice(resId)
+    }
+
+    private fun voiceRawRes(name: String): Int = runCatching {
+        getApplication<Application>().resources
+            .getIdentifier(name, "raw", getApplication<Application>().packageName)
+    }.getOrDefault(0)
+
+    // ---------------------------------------------------------------- 生图
+
+    /** 提交生图任务，立刻返回；真正执行在后台 */
+    fun submitImageTask(req: com.mindisle.app.data.model.ImageGenRequest) {
+        viewModelScope.launch {
+            imageRepo.submit(req)
+            // 记住本次选择，下次进来沿用
+            store.saveSettings(
+                store.snapshot().settings.copy(
+                    imageLastSize = req.size,
+                    imageLastGif = req.kind == com.mindisle.app.data.model.ImageGenRequest.KIND_GIF,
+                    imageLastFrameMs = req.frameDurationMs,
+                )
+            )
+            showToast("已挂起，可继续生成")
+        }
+    }
+
+    fun cancelImageTask(id: String) {
+        viewModelScope.launch {
+            imageRepo.cancelTask(id)
+            showToast("已取消该任务")
+        }
+    }
+
+    fun deleteImageWork(id: String) {
+        viewModelScope.launch {
+            imageRepo.deleteWork(id)
+            showToast("已删除")
+        }
+    }
+
+    fun consumeImageFinished() = imageRepo.consumeFinished()
+
+    /** 保存生图 API Key（加密存储） */
+    fun saveImageApiKey(plain: String, baseUrl: String) {
+        viewModelScope.launch {
+            val enc = if (plain.isBlank()) "" else secrets.encrypt(plain)
+            store.saveSettings(
+                store.snapshot().settings.copy(
+                    imageApiKeyEnc = enc,
+                    imageBaseUrl = baseUrl.ifBlank { "https://uuapi.io/v1" },
+                )
+            )
+            showToast(if (plain.isBlank()) "已清空生图 Key" else "已保存生图 API Key")
+        }
+    }
+
+    /** 读出明文 Key 给设置面板回显（留空则返回空串） */
+    fun imageApiKeyPlain(): String = runCatching {
+        // 用 StateFlow 的当前值，避免在 Composable 里调用 suspend 的 snapshot()
+        secrets.decrypt(root.value.settings.imageApiKeyEnc)
+    }.getOrDefault("")
+
+    companion object {
+        const val PREVIEW_ID = "__preview__"
+    }
+
+
     private suspend fun <T> withContextIO(block: suspend () -> T): T =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { block() }
+
+    override fun onCleared() {
+        speech.release()
+        super.onCleared()
+    }
 }
 
 /** 从 Markdown 文本解析 Skill */

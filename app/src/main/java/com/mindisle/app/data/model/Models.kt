@@ -86,6 +86,34 @@ data class AppSettings(
     val haptics: Boolean = true,
     val showTokenMeter: Boolean = true,
     val keepScreenOnWhileStreaming: Boolean = true,
+    /** 语音朗读音色，默认云希（阳光少年） */
+    val voiceId: String = "zh-CN-YunxiNeural",
+    /** 语速倍率 0.7–1.5 */
+    val voiceSpeed: Float = 1.0f,
+    /** 每条 AI 回复自动朗读 */
+    val autoSpeak: Boolean = false,
+    /** 超过该字数不自动朗读，避免长文一次念很久 */
+    val autoSpeakMaxChars: Int = 600,
+    /** 打赏提醒开关 */
+    val rewardEnabled: Boolean = true,
+    /** 本轮阈值：完成这么多轮对话后弹出（每天随机 2–30） */
+    val rewardThreshold: Int = 0,
+    /** 当天已完成的对话轮数 */
+    val rewardRoundCount: Int = 0,
+    /** 阈值对应的日期（yyyyMMdd），跨天则重新抽随机数并清零计数 */
+    val rewardDateKey: Int = 0,
+    /** 是否已弹过（当天只弹一次） */
+    val rewardShownToday: Boolean = false,
+    /** 生图专用 API Key（密文，与聊天服务商分开） */
+    val imageApiKeyEnc: String = "",
+    /** 生图中转 Base URL，默认 uuapi */
+    val imageBaseUrl: String = "https://uuapi.io/v1",
+    /** 上次选过的画布尺寸，下次进来沿用 */
+    val imageLastSize: String = "4096x2304",
+    /** 上次是否开了 GIF */
+    val imageLastGif: Boolean = false,
+    /** 上次每帧时长 */
+    val imageLastFrameMs: Int = 100,
 )
 
 @Serializable
@@ -132,4 +160,58 @@ sealed interface StreamEvent {
     data class Usage(val promptTokens: Int, val completionTokens: Int) : StreamEvent
     data object Completed : StreamEvent
     data class Failed(val message: String, val retryable: Boolean = true) : StreamEvent
+}
+
+// ------------------------------------------------------------------ 生图
+
+/** 一次生图请求的参数 */
+data class ImageGenRequest(
+    val prompt: String,
+    /** [KIND_IMAGE] 静态图 / [KIND_GIF] 动图 */
+    val kind: String,
+    /** 静态图用，如 4096x2304；GIF 内部会强制 1024x1024 */
+    val size: String,
+    val frameCount: Int = 16,
+    val frameDurationMs: Int = 100,
+    /** false 表示图生图 */
+    val textToImage: Boolean = true,
+    val referenceImages: List<ImagePart> = emptyList(),
+) {
+    companion object {
+        const val KIND_IMAGE = "image"
+        const val KIND_GIF = "gif"
+
+        /** 4K 档画布尺寸，宽高均为 16 的倍数 */
+        val SIZE_OPTIONS: List<Pair<String, String>> = listOf(
+            "4096x2304" to "16:9 · 横版",
+            "2304x4096" to "9:16 · 竖版",
+            "4096x3072" to "4:3 · 横版",
+            "3072x4096" to "3:4 · 竖版",
+            "4096x4096" to "1:1 · 方形",
+            "4096x1728" to "21:9 · 宽银幕",
+        )
+    }
+}
+
+/** 生图结果：已下载好的字节 + 元信息 */
+data class ImageGenResult(
+    val bytes: ByteArray,
+    val width: Int,
+    val height: Int,
+    val mimeType: String,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ImageGenResult) return false
+        return bytes.contentEquals(other.bytes) && width == other.width &&
+            height == other.height && mimeType == other.mimeType
+    }
+
+    override fun hashCode(): Int {
+        var result = bytes.contentHashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + mimeType.hashCode()
+        return result
+    }
 }

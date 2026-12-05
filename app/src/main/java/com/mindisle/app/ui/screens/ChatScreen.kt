@@ -58,6 +58,8 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
@@ -133,6 +135,41 @@ fun ChatScreen(
     val streamingId by chatVm.streamingId.collectAsStateWithLifecycle()
     val usage by chatVm.usage.collectAsStateWithLifecycle()
     val error by chatVm.error.collectAsStateWithLifecycle()
+    val speakingId by vm.speakingId.collectAsStateWithLifecycle()
+
+    // 记录已自动朗读过的消息，避免重组时重复播报
+    var lastAutoSpokenId by remember(convId) { mutableStateOf<String?>(null) }
+
+    // 标记「本页发生过流式」，只有真正聊过一轮才计数，
+    // 避免打开历史会话时把最后一条旧消息误判成新一轮
+    var streamedHere by remember(convId) { mutableStateOf(false) }
+    LaunchedEffect(streaming) {
+        if (streaming) streamedHere = true
+    }
+
+    // 离开会话页时停播，避免声音跟着用户跑到别的页面
+    DisposableEffect(convId) {
+        onDispose { vm.stopSpeaking() }
+    }
+
+    // 流式结束：自动朗读 + 打赏轮次计数
+    LaunchedEffect(streaming, streamingId, messages) {
+        if (streaming || streamingId != null) return@LaunchedEffect
+        val last = messages.lastOrNull { it.role == "assistant" && it.content.isNotBlank() }
+            ?: return@LaunchedEffect
+        if (last.id == lastAutoSpokenId) return@LaunchedEffect
+        lastAutoSpokenId = last.id
+
+        // 一轮对话完成：累计打赏提醒的轮数（仅本页真实聊过才算）
+        if (streamedHere) {
+            streamedHere = false
+            vm.onConversationRoundFinished()
+        }
+
+        if (!root.settings.autoSpeak) return@LaunchedEffect
+        if (last.content.length > root.settings.autoSpeakMaxChars) return@LaunchedEffect
+        vm.speakMessage(last.id, last.content)
+    }
 
     var conv by remember { mutableStateOf<ConversationEntity?>(null) }
     LaunchedEffect(convId) {
@@ -306,6 +343,7 @@ fun ChatScreen(
         if (doc == null) {
             input = ""
             pendingImages = emptyList()
+            vm.stopSpeaking()
             chatVm.send(
                 question, role, skills, root.settings.streaming, { },
                 sourceLabel = "", images = images,
@@ -448,12 +486,16 @@ fun ChatScreen(
                         m = m,
                         roleEmoji = conv?.roleEmoji ?: "💬",
                         isStreaming = streamingId == m.id,
+                        isSpeaking = speakingId == m.id,
+                        onSpeak = { vm.speakMessage(m.id, m.content) },
                         onCopy = {
                             scope.launch {
                                 // handled inside bubble
                             }
                         },
                         onRegenerate = {
+                            vm.stopSpeaking()
+                            lastAutoSpokenId = null
                             chatVm.regenerate(m.id, role, skills, root.settings.streaming)
                         },
                         onEdit = { editTarget = m; editText = m.content },
@@ -805,7 +847,10 @@ fun ChatScreen(
                             }
                         )
                         .clickable(enabled = streaming || ((input.isNotBlank() || pendingDoc != null) && !sendingDoc)) {
-                            if (streaming) chatVm.stop() else submitMessage()
+                            if (streaming) {
+                                vm.stopSpeaking()
+                                chatVm.stop()
+                            } else submitMessage()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -970,6 +1015,8 @@ private fun MessageBubble(
     m: MessageEntity,
     roleEmoji: String,
     isStreaming: Boolean,
+    isSpeaking: Boolean,
+    onSpeak: () -> Unit,
     onCopy: () -> Unit,
     onRegenerate: () -> Unit,
     onEdit: () -> Unit,
@@ -1269,6 +1316,14 @@ private fun MessageBubble(
                         }
                         MetricAction(Icons.Rounded.Refresh, "重新生成", dim) { onRegenerate() }
                         MetricAction(Icons.Rounded.Delete, "删除", ext.danger.copy(alpha = 0.9f)) { onDelete() }
+                        if (m.content.isNotBlank()) {
+                            MetricAction(
+                                if (isSpeaking) Icons.Rounded.StopCircle else Icons.Rounded.VolumeUp,
+                                if (isSpeaking) "停止" else "语音",
+                                if (isSpeaking) MaterialTheme.colorScheme.primary
+                                else dim,
+                            ) { onSpeak() }
+                        }
                     }
                 }
             }
