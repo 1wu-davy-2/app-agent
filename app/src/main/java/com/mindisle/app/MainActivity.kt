@@ -58,6 +58,19 @@ class MainActivity : ComponentActivity() {
             val dark = resolveMindIsleDarkTheme(root.settings.themeMode)
             LaunchedEffect(dark) { syncSystemBars(dark) }
 
+            // 每次回到前台触发一次备份扫描同步（内部 30 分钟节流）。
+            // 让「进软件就自动同步」成为确定行为，不依赖用户点「立即备份」。
+            val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+            androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+                val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                    if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                        vm.scanBackupOnForeground()
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
             MindIsleTheme(
                 themeMode = root.settings.themeMode,
                 accent = root.settings.accent,

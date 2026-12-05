@@ -93,7 +93,7 @@ interface MessageDao {
         ImageTaskEntity::class,
         PendingBackupEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -210,6 +210,23 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v7 → v8：image_works 增加 source 字段。
+         *
+         * 用来区分「AI 生成」和「用户上传」——聊天里发的图现在也会落盘到
+         * image_works（为了能备份到 OSS），但不能出现在作品页、
+         * 也不能被 pruneOverflow 当配额清掉。
+         *
+         * 老数据全部标记为 gen（之前只有生成的作品）。
+         */
+        private val MIGRATION_7_8 = object : androidx.room.migration.Migration(7, 8) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `image_works` ADD COLUMN `source` TEXT NOT NULL DEFAULT 'gen'"
+                )
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -217,10 +234,11 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    // 提供 v1→…→v7 全链路，Room 会自动串联老库升级，不丢数据
+                    // 提供 v1→…→v8 全链路，Room 会自动串联老库升级，不丢数据
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
                         MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
+                        MIGRATION_7_8,
                     )
                     // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()

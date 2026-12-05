@@ -104,6 +104,58 @@ class ImageRepository(
         db.imageWorkDao().delete(id)
     }
 
+    /**
+     * 保存用户从相册选的图（聊天里发的那种）。
+     *
+     * ## 为什么要走 image_works
+     *
+     * 聊天发图原本只是把 Base64 塞进请求体、缩略图存进 messages.imageThumbs，
+     * **原图不落盘**——所以 OSS 备份完全覆盖不到它，换机就丢了。
+     *
+     * 这里把原图存成 ImageWorkEntity（textToImage=false），
+     * 就能复用已有的 blob 备份链路：
+     * - 实时：ChatBackup.enqueueMessage → enqueueWorkBlob
+     * - 回填：backfillStandaloneImages 会扫全表
+     * - 恢复：按 att 事件里的 sha 下载还原
+     *
+     * 用 textToImage=false 标记为「用户上传」，作品页据此过滤，
+     * pruneOverflow 也不会清理它们。
+     *
+     * @return 落库后的作品记录；失败返回 null（不影响发消息主流程）
+     */
+    suspend fun saveUserImage(
+        bytes: ByteArray,
+        mime: String,
+        fileName: String = "",
+    ): ImageWorkEntity? = runCatching {
+        val id = java.util.UUID.randomUUID().toString()
+        val dir = File(context.filesDir, "user_uploads").apply { mkdirs() }
+        val ext = when (mime) {
+            "image/gif" -> "gif"
+            "image/jpeg" -> "jpg"
+            "image/webp" -> "webp"
+            else -> "png"
+        }
+        val f = File(dir, "$id.$ext")
+        f.writeBytes(bytes)
+
+        val work = ImageWorkEntity(
+            id = id,
+            // 用户图没有提示词，用文件名占位，方便恢复后还能看出是哪张
+            prompt = fileName.ifBlank { "用户上传的图片" },
+            kind = "image",
+            filePath = f.absolutePath,
+            sizeBytes = bytes.size.toLong(),
+            // textToImage=false 表示「不是纯文生图」；
+            // source="user" 才是「用户上传」的准标记，作品页和清理配额都靠它
+            textToImage = false,
+            source = "user",
+            createdAt = System.currentTimeMillis(),
+        )
+        db.imageWorkDao().upsert(work)
+        work
+    }.getOrNull()
+
     suspend fun clearFinishedTasks() = db.imageTaskDao().clearFinished()
 
     /**

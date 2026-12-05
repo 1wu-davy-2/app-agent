@@ -154,6 +154,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 启动备份消费循环，并补传上次进程被杀时没传完的记录。
         // 内部吞掉所有异常，启动失败也不影响 App 正常使用。
         runCatching { backup.start() }
+        // 启动后主动扫一遍：把上次进程被杀时漏传的图片补上（30 分钟节流）
+        runCatching { backup.scanAndSync() }
         // 清理上次生图被中断留下的「正在画…」占位消息（否则界面上永远转圈）
         viewModelScope.launch {
             runCatching { imageRepo.purgeStalePaintingPlaceholders() }
@@ -224,6 +226,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 从设置页手动重看引导 */
     fun replayOnboarding() { _showOnboarding.value = true }
+
+    /**
+     * 回到前台时触发一次备份扫描同步。
+     *
+     * 内部有 30 分钟节流（见 ChatBackup.scanAndSync），
+     * 所以频繁切前后台不会反复上传。
+     */
+    fun scanBackupOnForeground() {
+        runCatching { backup.scanAndSync() }
+    }
 
     fun showToast(msg: String) { _toast.value = msg }
     fun clearToast() { _toast.value = null }

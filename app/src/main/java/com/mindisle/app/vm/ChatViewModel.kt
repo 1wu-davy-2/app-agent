@@ -122,6 +122,22 @@ class ChatViewModel(
             val conv = repo.conversationOnce(convId) ?: return@launch
             val now = System.currentTimeMillis()
 
+            // 把用户从相册选的图落盘成 ImageWork，才能进入 OSS 备份链路。
+            // 之前只把缩略图塞进 messages.imageThumbs，原图不落盘，
+            // 备份完全覆盖不到，换机就丢了。
+            // 一条消息最多 4 张图，但 MessageEntity.imageWorkId 只有一个字段，
+            // 所以：全部落盘并逐个入备份队列，imageWorkId 只记第一张供气泡显示。
+            val savedWorkIds = if (images.isNotEmpty() && imageRepo != null) {
+                images.mapNotNull { part ->
+                    runCatching {
+                        val bytes = android.util.Base64.decode(part.base64, android.util.Base64.DEFAULT)
+                        imageRepo.saveUserImage(bytes, part.mimeType)
+                    }.getOrNull()?.id
+                }
+            } else {
+                emptyList()
+            }
+
             val userMsg = MessageEntity(
                 id = UUID.randomUUID().toString(),
                 conversationId = convId,
@@ -132,12 +148,20 @@ class ChatViewModel(
                 // 缩略图随消息落库，气泡才能回显「这条消息带了图」
                 imageThumbs = images.mapNotNull { it.thumbBase64.ifBlank { null } }
                     .joinToString("\n"),
+                // 刻意不设置 imageWorkId：那是「AI 生图结果」的字段，
+                // 设了气泡会从缩略图 chip 变成大图卡片，属于 UI 变更。
+                // 这里只做备份，不改现有展示。
             )
             // 只写库，UI 由 DB Flow 驱动，避免同一条消息被追加两次
             repo.addMessage(userMsg)
             onTitleMayChange()
             // 用户消息立刻备份：即使随后 AI 请求失败，用户说的话也不会丢
             runCatching { backup?.enqueueMessage(userMsg) }
+            // 聊天里上传的图原本完全不备份（原图不落盘）。
+            // 现在已落盘成 ImageWork，这里逐张补入 blob 队列。
+            savedWorkIds.forEach { wid ->
+                runCatching { backup?.enqueueWorkBlob(convId, userMsg.id, wid, now) }
+            }
 
             val assistantId = UUID.randomUUID().toString()
             val placeholder = MessageEntity(

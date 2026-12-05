@@ -241,7 +241,14 @@ class ChatBackup(
 
     // ---------------------------------------------------------------- 内部：入队 blob
 
-    private suspend fun enqueueWorkBlob(convId: String, msgId: String, workId: String, ts: Long) {
+    /**
+     * 把一张图片的 blob 入队上传。
+     *
+     * 公开是因为一条消息可能带多张图（最多 4 张），
+     * 而 [MessageEntity.imageWorkId] 只能记一个，
+     * 所以 ChatViewModel 会把第 2 张及之后的图单独补进来。
+     */
+    suspend fun enqueueWorkBlob(convId: String, msgId: String, workId: String, ts: Long) {
         val work = imageWorkDao.byId(workId) ?: return
         val file = File(work.filePath)
         // 文件已被清理（pruneOverflow 或用户手动删）→ 只记一条没有 blob 的 att，
@@ -257,7 +264,7 @@ class ChatBackup(
                             BackupEvent.att(
                                 convId = convId,
                                 msgId = msgId,
-                                kind = if (work.textToImage) "gen" else "user",
+                                kind = if (work.source == "user") "user" else "gen",
                                 blob = "",
                                 prompt = work.prompt,
                                 width = work.width,
@@ -291,7 +298,7 @@ class ChatBackup(
                         BackupEvent.att(
                             convId = convId,
                             msgId = msgId,
-                            kind = if (work.textToImage) "gen" else "user",
+                            kind = if (work.source == "user") "user" else "gen",
                             blob = sha,
                             prompt = work.prompt,
                             width = work.width,
@@ -571,6 +578,55 @@ class ChatBackup(
         textSignal.trySend(Unit)
         blobSignal.trySend(Unit)
         safeLaunch { backfillIfNeeded() }
+    }
+
+    /**
+     * 进入 App 时调用的「扫描同步」。
+     *
+     * 与 [syncNow] 的区别：
+     * - [syncNow] 只唤醒两个队列（传的是已经入队的记录）
+     * - 这里额外扫一遍 image_works，把「因为实时入队失败/进程被杀
+     *   而漏掉的图片」补上——HEAD 幂等，已传过的会直接跳过
+     *
+     * ## 为什么要节流
+     * 每次切回前台都全量 HEAD 一遍图片，图多了会很耗流量和电。
+     * 默认 30 分钟内只扫一次；用户手动点「立即备份」不受限制。
+     *
+     * @param force true 表示忽略节流（手动触发时用）
+     */
+    fun scanAndSync(force: Boolean = false) {
+        textSignal.trySend(Unit)
+        blobSignal.trySend(Unit)
+
+        val now = System.currentTimeMillis()
+        if (!force && now - lastScanAt.get() < SCAN_THROTTLE_MS) return
+        lastScanAt.set(now)
+
+        safeLaunch {
+            // 先把上次没跑完的历史回填补上（已 done 的会立即返回）
+            backfillIfNeeded()
+            // 再扫一遍图片增量：回填 done 之后新增的图靠这里兜底
+            runCatching { scanImagesOnly() }
+            refreshStatus()
+        }
+    }
+
+    /** 距上次扫描的时间戳，用于节流 */
+    private val lastScanAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /**
+     * 只扫图片，不做会话回填。
+     *
+     * 幂等：每张图先 HEAD，OSS 上已有同 sha 的对象就跳过。
+     */
+    private suspend fun scanImagesOnly() {
+        val s = runCatching { store.snapshot().settings }.getOrNull() ?: return
+        if (!s.backupEnabled) return
+        if (!s.backupImages) return
+        val cfg = buildConfig() ?: return
+        val client = OssClient(cfg)
+        val device = DeviceId.folder(context)
+        backfillStandaloneImages(client, cfg, device)
     }
 
     // ---------------------------------------------------------------- 历史回填
@@ -890,6 +946,14 @@ class ChatBackup(
             com.mindisle.app.data.db.MessageEntity.PAINTING_PLACEHOLDER
 
         private const val MAX_ATTEMPTS = 8
+
+        /**
+         * 进 App 自动扫描的节流窗口。
+         *
+         * 30 分钟内只扫一次图片：每次切前台都 HEAD 一遍所有图太耗流量。
+         * 新产生的图走实时入队（enqueueWorkBlob），不依赖这个扫描。
+         */
+        private const val SCAN_THROTTLE_MS = 30L * 60L * 1000L
 
         /** 第 n 次失败后的等待：5s, 15s, 60s, 5min, 15min, 30min, 1h */
         private val BACKOFF_MS = longArrayOf(

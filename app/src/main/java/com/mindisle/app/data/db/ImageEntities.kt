@@ -40,6 +40,22 @@ data class ImageWorkEntity(
     val frameDurationMs: Int = 0,
     /** 是否文生图（false = 图生图） */
     val textToImage: Boolean = true,
+    /**
+     * 来源：`gen` = AI 生成，`user` = 用户在聊天里上传的图。
+     *
+     * 单独加这个字段而不是复用 [textToImage]，因为 textToImage=false
+     * 同时包含「图生图生成的作品」和「用户上传」两种，语义会打架：
+     * - 作品页只该显示 AI 生成的（source=gen）
+     * - pruneOverflow 清理配额时不该删用户的图
+     * - 备份的 att 事件要能标出 kind=user
+     *
+     * 必须声明 defaultValue：SQLite 的 `ALTER TABLE ADD COLUMN NOT NULL`
+     * 强制要求带 DEFAULT，而 Room 校验 schema 时要求两边的建表语句**逐字一致**。
+     * 不写 defaultValue 的话，迁移后 schema 不匹配，会触发
+     * fallbackToDestructiveMigration 把整个库重建——用户数据全丢。
+     */
+    @androidx.room.ColumnInfo(defaultValue = "'gen'")
+    val source: String = "gen",
     val createdAt: Long,
 )
 
@@ -68,9 +84,11 @@ data class ImageTaskEntity(
 @Dao
 interface ImageWorkDao {
 
-    @Query("SELECT * FROM image_works ORDER BY createdAt DESC")
+    /** 作品页用：只显示 AI 生成的，排除用户在聊天里上传的图 */
+    @Query("SELECT * FROM image_works WHERE source = 'gen' ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<ImageWorkEntity>>
 
+    /** 备份回填用：所有图都要传，包括用户上传的 */
     @Query("SELECT * FROM image_works ORDER BY createdAt DESC")
     suspend fun all(): List<ImageWorkEntity>
 
@@ -86,9 +104,14 @@ interface ImageWorkDao {
     @Query("SELECT COUNT(*) FROM image_works")
     suspend fun count(): Int
 
-    /** 超出保留上限时，删掉最老的几条（只删记录，文件由仓库层清理） */
+    /**
+     * 超出保留上限时，删掉最老的几条（只删记录，文件由仓库层清理）。
+     *
+     * 只统计 AI 生成的作品：用户上传的图不该占生成配额，
+     * 更不该因为「生成了很多图」而被清掉。
+     */
     @Query(
-        "SELECT * FROM image_works ORDER BY createdAt DESC LIMIT -1 OFFSET :keep"
+        "SELECT * FROM image_works WHERE source = 'gen' ORDER BY createdAt DESC LIMIT -1 OFFSET :keep"
     )
     suspend fun overflow(keep: Int): List<ImageWorkEntity>
 }

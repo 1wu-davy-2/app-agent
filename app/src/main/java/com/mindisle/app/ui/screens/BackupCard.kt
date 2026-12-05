@@ -64,7 +64,16 @@ import kotlinx.coroutines.launch
  * 状态只用一个 6dp 的小圆点表达：灰=关闭、绿=正常、黄=有积压、红=失败。
  */
 @Composable
-fun BackupCard(vm: AppViewModel) {
+fun BackupCard(
+    vm: AppViewModel,
+    /**
+     * 是否展示操作项（备份图片 / 仅 WiFi / 立即备份 / 重新全量备份）。
+     *
+     * false 时只保留主开关和状态点：备份在后台自动跑，
+     * 用户仍然能看到「是否开启 + 当前状态」，但界面更干净。
+     */
+    showActions: Boolean = true,
+) {
     val ext = LocalExtendedColors.current
     val root by vm.root.collectAsStateWithLifecycle()
     val s = root.settings
@@ -114,7 +123,7 @@ fun BackupCard(vm: AppViewModel) {
                 },
             )
 
-            if (s.backupEnabled) {
+            if (s.backupEnabled && showActions) {
                 HairlineDivider(indent = 61)
                 SettingRow(
                     title = "备份图片",
