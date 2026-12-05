@@ -66,6 +66,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 有作品完成时的一次性事件，UI 收到后弹通知并消费 */
     val imageFinished = imageRepo.finishedEvent
 
+    // ---------------------------------------------------------------- 版本更新
+    // 注意：这些字段必须在 init 块之前声明。
+    // Kotlin 属性按声明顺序初始化，如果 init 里调用 checkUpdate() 时
+    // _updateAvailable 还没初始化，它就是 null，访问 .value 会 NPE 崩溃。
+
+    private val updateChecker = com.mindisle.app.data.update.UpdateChecker()
+
+    /** 发现的新版本；null 表示没有更新或还没查过 */
+    private val _updateAvailable =
+        MutableStateFlow<com.mindisle.app.data.update.UpdateChecker.Release?>(null)
+    val updateAvailable: StateFlow<com.mindisle.app.data.update.UpdateChecker.Release?> =
+        _updateAvailable.asStateFlow()
+
+    private val _checkingUpdate = MutableStateFlow(false)
+    val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
+
+    // ---------------------------------------------------------------- 新人引导
+
+    /** 引导是否展示中 */
+    private val _showOnboarding = MutableStateFlow(false)
+    val showOnboarding: StateFlow<Boolean> = _showOnboarding.asStateFlow()
+
     /** 全局语音调度器：试听与聊天朗读共用，保证同一时刻只有一个声音 */
     val speech = SpeechManager(app)
 
@@ -156,17 +178,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 版本更新
 
-    private val updateChecker = com.mindisle.app.data.update.UpdateChecker()
-
-    /** 发现的新版本；null 表示没有更新或还没查过 */
-    private val _updateAvailable =
-        MutableStateFlow<com.mindisle.app.data.update.UpdateChecker.Release?>(null)
-    val updateAvailable: StateFlow<com.mindisle.app.data.update.UpdateChecker.Release?> =
-        _updateAvailable.asStateFlow()
-
-    private val _checkingUpdate = MutableStateFlow(false)
-    val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
-
     /**
      * 检查更新。
      *
@@ -200,12 +211,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissUpdate() { _updateAvailable.value = null }
-
-    // ---------------------------------------------------------------- 新人引导
-
-    /** 引导是否展示中 */
-    private val _showOnboarding = MutableStateFlow(false)
-    val showOnboarding: StateFlow<Boolean> = _showOnboarding.asStateFlow()
 
     /** 启动时判断要不要展示引导：没看完过就展示 */
     fun maybeShowOnboarding() {
