@@ -66,12 +66,28 @@ object OssSigner {
             .sortedBy { it.key }
             .joinToString("") { "${it.key}:${it.value.trim()}\n" }
 
-        // AdditionalHeaders 留空：content-length 交给 HTTP 层
+        // OSS V4 的 CanonicalRequest 结构是：
+        //   HTTP Verb \n
+        //   Canonical URI \n
+        //   Canonical Query String \n
+        //   Canonical Headers \n        ← canonicalHeaders 自身每个头都以 \n 结尾
+        //   Additional Headers \n       ← 这里为空，但**这一行必须存在**
+        //   Hashed Payload
+        //
+        // 所以 CanonicalHeaders 之后要出现 **三个连续换行**：
+        //   1) canonicalHeaders 末尾自带的那个
+        //   2) Canonical Headers 行结束的 \n
+        //   3) Additional Headers（空行）结束的 \n
+        //
+        // 之前只加了两个，导致 SHA256 与服务端算出的一致但内容不同，
+        // 表现为 403 SignatureDoesNotMatch。这是 OSS V4 最隐蔽的坑之一。
         val canonicalRequest = buildString {
             append(method).append('\n')
             append(canonicalUri).append('\n')
             append(subresource).append('\n')
-            append(canonicalHeaders).append('\n')
+            append(canonicalHeaders)
+            append('\n')
+            append('\n')
             append("UNSIGNED-PAYLOAD")
         }
 
