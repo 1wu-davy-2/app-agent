@@ -44,6 +44,65 @@ val ossEndpoint = ossProp("MINDISLE_OSS_ENDPOINT", "oss.endpoint").ifBlank { "os
 val ossAk = ossProp("MINDISLE_OSS_AK", "oss.ak")
 val ossSk = ossProp("MINDISLE_OSS_SK", "oss.sk")
 
+// ---------------------------------------------------------------- 固定签名
+//
+// ## 为什么需要这个
+//
+// 默认的 debug 签名是 Gradle 在**每台机器上各自随机生成**的：
+// 本地 ~/.android/debug.keystore 一个，GitHub Actions 的 Ubuntu runner
+// 每次又是另一个。两者证书不同，Android 会拒绝覆盖安装，提示
+// 「安装包和已安装应用的签名不一致」，只能卸载重装——**卸载会清空所有数据**。
+//
+// 所以这里固定用一个 keystore：
+//   1. 环境变量 MINDISLE_KEYSTORE_B64（CI 从 GitHub Secrets 注入，base64 编码）
+//   2. local.properties 里的 keystore.path（本机构建）
+//   3. 都没有 → 回退到默认 debug 签名（仅限纯本地开发，不能跨机覆盖安装）
+//
+// keystore 密码是 debug 级别（android/androiddebugkey），不是机密；
+// 但为了不让它出现在仓库里，仍然通过 Secrets / local.properties 传递。
+
+/**
+ * 解析出固定签名用的 keystore **路径**（返回 String 而不是 File）。
+ *
+ * 为什么返回 String：build.gradle.kts 里 `java` 被 Gradle 的
+ * JavaPluginExtension 占用，`java.io.File` 这种全限定名会解析失败，
+ * 连 `import java.io.File` 都不行（`java.io` 里的 io 也被挡）。
+ * 所以这里只处理路径字符串，交给 AGP 的 storeFile = file(路径) 去构造。
+ */
+val fixedKeystorePath: String? = run {
+    // 1. CI：从 base64 还原到 build 目录
+    val b64 = System.getenv("MINDISLE_KEYSTORE_B64").orEmpty()
+    if (b64.isNotBlank()) {
+        return@run runCatching {
+            val out = layout.buildDirectory.file("mindisle.jks").get().asFile
+            out.parentFile.mkdirs()
+            out.writeBytes(Base64.getDecoder().decode(b64))
+            out.absolutePath
+        }.getOrNull()
+    }
+    // 2. 本地：local.properties 里显式指定的路径
+    val p = ossProp("MINDISLE_KEYSTORE_PATH", "keystore.path")
+    if (p.isNotBlank()) {
+        val f = rootProject.file(p)
+        if (f.exists()) return@run f.absolutePath
+    }
+    // 3. 回退：系统默认 debug keystore。
+    //    它就是你手机上已装 App 的签名来源，用它构建可以覆盖安装不丢数据。
+    val home = System.getProperty("user.home").orEmpty()
+    if (home.isNotBlank()) {
+        val f = rootProject.file("$home/.android/debug.keystore")
+        if (f.exists()) return@run f.absolutePath
+    }
+    null
+}
+
+val keystorePassword = System.getenv("MINDISLE_KEYSTORE_PASS")
+    ?: ossProp("MINDISLE_KEYSTORE_PASS", "keystore.pass").ifBlank { "android" }
+val keystoreAlias = System.getenv("MINDISLE_KEYSTORE_ALIAS")
+    ?: ossProp("MINDISLE_KEYSTORE_ALIAS", "keystore.alias").ifBlank { "androiddebugkey" }
+val keystoreKeyPassword = System.getenv("MINDISLE_KEY_PASS")
+    ?: ossProp("MINDISLE_KEY_PASS", "keystore.keypass").ifBlank { keystorePassword }
+
 /** 转成合法的 Kotlin 字符串字面量，防止值里出现引号/反斜杠把生成的 BuildConfig 弄坏 */
 fun kotlinString(v: String): String =
     "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$") + "\""
@@ -86,8 +145,8 @@ android {
         applicationId = "com.mindisle.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.1.1"
+        versionCode = 12
+        versionName = "1.1.2"
         vectorDrawables { useSupportLibrary = true }
 
         // 构建号：CI 打 tag 用 v{versionName}-build.{run_number}，
@@ -123,14 +182,30 @@ android {
         buildConfigField("boolean", "HAS_BUILT_IN_OSS", (ossAk.isNotBlank() && ossSk.isNotBlank()).toString())
     }
 
+    signingConfigs {
+        // 固定签名：保证本地构建和 CI 构建的证书一致，可互相覆盖安装。
+        // 没有可用 keystore 时不创建这个配置，Gradle 会回退到默认 debug 签名。
+        fixedKeystorePath?.let { kp ->
+            create("fixed") {
+                storeFile = rootProject.file(kp)
+                storePassword = keystorePassword
+                keyAlias = keystoreAlias
+                keyPassword = keystoreKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false
             isDebuggable = true
+            // 有固定 keystore 就用它，否则用 AGP 默认的 debug 签名
+            signingConfig = signingConfigs.findByName("fixed") ?: signingConfigs.getByName("debug")
         }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("fixed") ?: signingConfigs.getByName("debug")
         }
     }
 

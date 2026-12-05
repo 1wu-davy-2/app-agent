@@ -41,6 +41,10 @@ jobs:
       # 把 OSS 备份凭证写进 local.properties（该文件已被 .gitignore 忽略，
       # 不会进仓库）。值来自 GitHub Secrets，Actions 会自动在日志里打码。
       # 没配置这些 Secret 也能构建，只是 APK 里不带内置凭证。
+      #
+      # 同时注入固定签名用的 keystore（base64）。
+      # 没有它的话 CI 每次会用随机 debug 证书，装到手机上会提示
+      # 「签名不一致」，只能卸载重装——那会清空用户数据。
       - name: Inject OSS credentials
         env:
           OSS_BUCKET: ${{ secrets.MINDISLE_OSS_BUCKET }}
@@ -48,6 +52,7 @@ jobs:
           OSS_ENDPOINT: ${{ secrets.MINDISLE_OSS_ENDPOINT }}
           OSS_AK: ${{ secrets.MINDISLE_OSS_AK }}
           OSS_SK: ${{ secrets.MINDISLE_OSS_SK }}
+          KEYSTORE_B64: ${{ secrets.MINDISLE_KEYSTORE_B64 }}
         run: |
           : > local.properties
           echo "sdk.dir=$ANDROID_HOME" >> local.properties
@@ -61,6 +66,11 @@ jobs:
           else
             echo "未配置 MINDISLE_OSS_* Secret，APK 将不带内置凭证（不影响构建）"
           fi
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "已配置固定签名 keystore，可与本地构建互相覆盖安装"
+          else
+            echo "未配置 MINDISLE_KEYSTORE_B64，将使用随机 debug 签名（无法覆盖安装本地包）"
+          fi
 
       - name: Build debug APK
         run: |
@@ -69,10 +79,11 @@ jobs:
           # App 内检查更新时用它和 release tag 里的 build.N 比较
           export MINDISLE_BUILD=${{ github.run_number }}
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
-          # 构建完立刻删掉含明文凭证的 local.properties，
-          # 避免后续步骤（打包/上传 artifact）意外把它带出去。
+          # 构建完立刻删掉含明文凭证的 local.properties 和临时 keystore，
+          # 避免后续步骤（打包/上传 artifact）意外把它们带出去。
           # APK 里已经是加密后的密文，删掉源文件不影响产物。
           rm -f local.properties
+          rm -f app/build/mindisle.jks
 
       - name: Wipe credentials
         if: always()
