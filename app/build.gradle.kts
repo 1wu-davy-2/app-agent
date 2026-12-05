@@ -145,15 +145,32 @@ android {
         applicationId = "com.mindisle.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.1.5"
+        versionCode = 16
+        versionName = "1.1.6"
         vectorDrawables { useSupportLibrary = true }
 
-        // 构建号：CI 打 tag 用 v{versionName}-build.{run_number}，
-        // App 内检查更新时需要拿它和 release 比对，所以注入到 BuildConfig。
-        // 本地构建没有这个环境变量，默认 0（表示「开发版」，不参与比较）。
-        val ciBuild = (System.getenv("MINDISLE_BUILD") ?: "0").toIntOrNull() ?: 0
-        buildConfigField("int", "BUILD_NUMBER", ciBuild.toString())
+        // 构建号：用于 App 内「检查更新」比较版本。
+        //
+        // ## 为什么用 git 提交数，而不是 CI 的 run_number
+        //
+        // 之前本地构建没设 MINDISLE_BUILD，BUILD_NUMBER 恒为 0，
+        // 而 CI 上是 run_number（比如 34）。于是本地包永远认为
+        // 「GitHub 上有新版」——即使代码完全一样，也一直弹更新提示。
+        //
+        // 改成「git 提交数」后，本地和 CI 从同一个 commit 构建出来
+        // 得到的是同一个数字，比较结果才正确：
+        // 装了最新提交的包 → 不会提示更新；落后了 → 才提示。
+        //
+        // CI 侧需要在 checkout 时设 fetch-depth: 0，否则浅克隆只算到 1。
+        val localBuild = runCatching {
+            val proc = ProcessBuilder("git", "rev-list", "--count", "HEAD")
+                .directory(rootDir)
+                .redirectErrorStream(true)
+                .start()
+            proc.inputStream.bufferedReader().use { it.readText().trim().toInt() }
+        }.getOrDefault(0)
+        val buildNumber = System.getenv("MINDISLE_BUILD")?.toIntOrNull() ?: localBuild
+        buildConfigField("int", "BUILD_NUMBER", buildNumber.toString())
 
         // 内置备份凭证。
         //

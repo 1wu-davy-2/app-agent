@@ -61,15 +61,15 @@ import com.mindisle.app.ui.theme.LocalExtendedColors
 import com.mindisle.app.vm.AppViewModel
 
 /**
- * 是否在设置页展示「备份」的**操作项**（备份图片 / 仅 WiFi / 立即备份 / 重新全量备份）。
+ * 是否在设置页展示「备份」整个区块（主开关 + 状态点 + 操作项）。
  *
- * 备份已经调通并在后台自动运行（启动 + 回前台扫描同步），
- * 用户要求把调试期那些操作按钮隐藏，界面更干净。
- * 主开关和状态点仍然保留——不然用户完全看不到备份是否正常，出问题也没法察觉。
+ * 备份已调通并在后台自动运行（启动 + 回前台扫描同步），
+ * 用户要求整块隐藏，界面更干净。
  *
- * 以后要重新显示，改成 true 即可。
+ * 代价是看不到备份状态了——以后要排查备份问题，
+ * 把这里改成 true 就能恢复完整 UI。
  */
-private const val SHOW_BACKUP_ACTIONS = false
+private const val SHOW_BACKUP_UI = false
 
 @Composable
 fun SettingsScreen(
@@ -372,11 +372,13 @@ fun SettingsScreen(
                 }
             }
 
-            // 备份：主开关 + 状态点保留，下面的操作项按开关隐藏。
-            // 备份本身仍在后台自动运行，隐藏的只是调试期用的按钮。
-            item {
-                SectionLabel("备份")
-                BackupCard(vm = vm, showActions = SHOW_BACKUP_ACTIONS)
+            // 备份：整块隐藏（用户要求）。
+            // 备份功能本身仍在后台自动运行，只是不再在设置页展示。
+            if (SHOW_BACKUP_UI) {
+                item {
+                    SectionLabel("备份")
+                    BackupCard(vm = vm)
+                }
             }
 
             item {
