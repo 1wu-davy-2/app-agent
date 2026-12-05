@@ -12,3 +12,4 @@ app/build
 build
 *.keystore
 *.jks
+local.properties*

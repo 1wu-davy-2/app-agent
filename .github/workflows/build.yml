@@ -69,6 +69,10 @@ jobs:
           # App 内检查更新时用它和 release tag 里的 build.N 比较
           export MINDISLE_BUILD=${{ github.run_number }}
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          # 构建完立刻删掉含明文凭证的 local.properties，
+          # 避免后续步骤（打包/上传 artifact）意外把它带出去。
+          # APK 里已经是加密后的密文，删掉源文件不影响产物。
+          rm -f local.properties
 
       - name: Wipe credentials
         if: always()

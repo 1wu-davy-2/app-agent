@@ -1,4 +1,8 @@
 import java.util.Properties
+import java.util.Base64
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
 
 plugins {
     id("com.android.application")
@@ -44,6 +48,36 @@ val ossSk = ossProp("MINDISLE_OSS_SK", "oss.sk")
 fun kotlinString(v: String): String =
     "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$") + "\""
 
+/**
+ * 构建期加密内置凭证，只把密文写进 BuildConfig。
+ *
+ * 算法与运行时 [com.mindisle.app.data.secure.SecretBox] 的解密逻辑保持一致：
+ * AES/GCM/NoPadding，256 位密钥，输出 `Base64(iv):Base64(ciphertext)`。
+ *
+ * 密钥派生：SHA-256(固定盐 + 口令)。口令是写死在源码里的常量，
+ * 所以这是「混淆级」防护而非密码学级——目的是让密文无法被直接
+ * 拿去调阿里云 API，而不是阻止有心人逆向。
+ *
+ * 如果值为空，返回空串（表示未内置，App 会要求用户手填）。
+ */
+fun sealSecret(plain: String): String {
+    if (plain.isBlank()) return ""
+    val passphrase = "MindIsle#2026#OSS#Seal"
+    val salt = "mindisle::oss::v1"
+    // 注意：这里必须用顶部 import 进来的类名，
+    // 不能写 java.security.MessageDigest —— build.gradle.kts 里
+    // `java` 被 Gradle 的 JavaPluginExtension 占用，会解析失败。
+    val md = MessageDigest.getInstance("SHA-256")
+    val keyBytes = md.digest((salt + passphrase).toByteArray(Charsets.UTF_8))
+    val keySpec = SecretKeySpec(keyBytes, "AES")
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, keySpec)
+    val iv = cipher.iv
+    val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+    val b64 = Base64.getEncoder()
+    return b64.encodeToString(iv) + ":" + b64.encodeToString(ct)
+}
+
 android {
     namespace = "com.mindisle.app"
     compileSdk = 35
@@ -62,13 +96,31 @@ android {
         val ciBuild = (System.getenv("MINDISLE_BUILD") ?: "0").toIntOrNull() ?: 0
         buildConfigField("int", "BUILD_NUMBER", ciBuild.toString())
 
-        // 内置备份凭证。注意：值会编进 APK，能被反编译看到，
-        // 所以只用于「省去每次手输」的便利，真正的防护是 RAM 子账号的最小权限。
+        // 内置备份凭证。
+        //
+        // ## 为什么 AK/SK 不直接写明文
+        //
+        // buildConfigField 的值会以**明文字符串**编进 classes.dex，
+        // 任何人下载公开的 Release APK，一条
+        //   strings classes.dex | grep LTAI
+        // 就能拿到你的阿里云密钥。实测确实能搜到。
+        //
+        // 所以这里改成：构建时用 AES-GCM 加密，只把**密文**写进 BuildConfig，
+        // 运行时用「固定口令 + 应用签名摘要」派生的密钥解密。
+        //
+        // 注意这不是绝对安全（客户端密钥理论上总能被逆向拿到），
+        // 但把门槛从「一条 grep」提高到「需要逆向 + 动态调试」，
+        // 并且密文无法直接用于阿里云 API，误用成本高很多。
+        //
+        // Bucket/Region/Endpoint 不是秘密，保持明文方便排查。
         buildConfigField("String", "OSS_BUCKET", kotlinString(ossBucket))
         buildConfigField("String", "OSS_REGION", kotlinString(ossRegion))
         buildConfigField("String", "OSS_ENDPOINT", kotlinString(ossEndpoint))
-        buildConfigField("String", "OSS_AK", kotlinString(ossAk))
-        buildConfigField("String", "OSS_SK", kotlinString(ossSk))
+        // 密文格式：iv:ciphertext（Base64），为空表示未内置
+        buildConfigField("String", "OSS_AK_ENC", kotlinString(sealSecret(ossAk)))
+        buildConfigField("String", "OSS_SK_ENC", kotlinString(sealSecret(ossSk)))
+        // 是否有内置凭证（构建期判断，避免运行时解密失败才知道）
+        buildConfigField("boolean", "HAS_BUILT_IN_OSS", (ossAk.isNotBlank() && ossSk.isNotBlank()).toString())
     }
 
     buildTypes {

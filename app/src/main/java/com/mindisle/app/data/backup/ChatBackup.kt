@@ -804,10 +804,14 @@ class ChatBackup(
         if (ak.isBlank()) return null
 
         // SK：优先用设置页填的（加密存 DataStore），
-        // 没填过就回落到 BuildConfig 里的内置明文。
-        // 内置值本来就在 APK 里，不需要也不应该再加密存一份。
+        // 没填过就用构建期内置的——但内置值是密文，需要运行时解密，
+        // 不再是以前那种直接读 BuildConfig 明文的做法。
         val sk = runCatching { secrets.decrypt(s.backupSkEnc) }.getOrDefault("")
-            .ifBlank { runCatching { com.mindisle.app.BuildConfig.OSS_SK }.getOrDefault("") }
+            .ifBlank {
+                runCatching {
+                    com.mindisle.app.data.secure.BuiltInSecrets.accessKeySecret
+                }.getOrDefault("")
+            }
         if (sk.isBlank()) return null
 
         return OssConfig(

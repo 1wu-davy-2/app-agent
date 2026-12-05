@@ -133,8 +133,11 @@ data class AppSettings(
         .ifBlank { "oss-cn-shanghai.aliyuncs.com" },
     /** 对象前缀，默认 backup */
     val backupPrefix: String = "backup",
-    /** AccessKeyId（明文，本身不是秘密，仍需配 Secret 才能用） */
-    val backupAk: String = com.mindisle.app.BuildConfig.OSS_AK,
+    /**
+     * AccessKeyId（明文存，本身不是秘密，仍需配 Secret 才能用）。
+     * 留空则运行时用内置凭证（[com.mindisle.app.data.secure.BuiltInSecrets]）。
+     */
+    val backupAk: String = "",
     /**
      * AccessKeySecret 密文，由 SecretBox 加密后落盘。
      * 内置凭证不写这里——BuildConfig 里本来就是明文，没必要再加密一份。
@@ -199,11 +202,14 @@ val AppSettings.effectiveBackupEndpoint: String
         .ifBlank { "oss-cn-shanghai.aliyuncs.com" }
 
 val AppSettings.effectiveBackupAk: String
-    get() = backupAk.ifBlank { com.mindisle.app.BuildConfig.OSS_AK }
+    get() = backupAk.ifBlank {
+        // 内置凭证以密文形式存在 BuildConfig，运行时才解密
+        com.mindisle.app.data.secure.BuiltInSecrets.accessKeyId
+    }
 
 /** 构建时是否注入了内置凭证 */
 val AppSettings.hasBuiltInBackupCredentials: Boolean
-    get() = com.mindisle.app.BuildConfig.OSS_AK.isNotBlank()
+    get() = com.mindisle.app.data.secure.BuiltInSecrets.hasCredentials
 
 /** 一条待发送给模型的消息 */
 /**

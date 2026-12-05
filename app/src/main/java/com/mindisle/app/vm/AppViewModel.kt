@@ -91,6 +91,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _voiceUnavailable = MutableStateFlow(false)
     val voiceUnavailable: StateFlow<Boolean> = _voiceUnavailable.asStateFlow()
 
+    // ------------------------------------------------- 模型健康状态（标红用）
+    // 注意：这些字段必须在 init 块之前声明。
+    // Kotlin 属性按声明顺序初始化，init 里调用 healthMonitor.startOnce() 时
+    // 如果 healthMonitor 还没初始化就是 null，会 NPE 闪退（之前踩过这个坑）。
+
+    /** 探测工具（编辑页草稿检测和后台检测共用同一个连接池） */
+    private val draftProbe = com.mindisle.app.data.remote.ModelProbe()
+
+    /** 健康状态仓库：独立存 filesDir，不塞进 StoreRoot 避免频繁落盘 */
+    val healthStore = com.mindisle.app.data.health.ModelHealthStore(app)
+
+    /** 检测调度器：启动跑一次全量，之后按需（手动/聊天报错/保存前） */
+    val healthMonitor = com.mindisle.app.data.health.ModelHealthMonitor(
+        store = healthStore,
+        probe = draftProbe,
+        secrets = secrets,
+        readRoot = { store.snapshot() },
+    )
+
+    /** 模型健康状态（providerId|modelId → 状态），UI 据此标红 */
+    val modelHealth = healthStore.states
+
+    /** 是否正在检测 */
+    val healthChecking = healthMonitor.checking
+
     init {
         speech.onError = { msg ->
             // 语音不可用属于"功能级"失败，用红色横幅提示而不是普通 toast
@@ -135,6 +160,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         // 静默检查更新：只在新版存在时弹窗，失败不打扰
         checkUpdate(silent = true)
+        // 启动后检测一次模型可用性（只跑一次，不循环）
+        healthMonitor.startOnce()
         // 没看过引导就展示一次
         maybeShowOnboarding()
     }
@@ -415,9 +442,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------- 编辑页：草稿态模型检测
 
-    /** 探测工具（复用同一个 OkHttp 连接池） */
-    private val draftProbe = com.mindisle.app.data.remote.ModelProbe()
-
     /**
      * 检测一组「还没保存」的模型配置。
      *
@@ -452,6 +476,50 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun maskKey(enc: String): String = secrets.mask(secrets.decrypt(enc))
+
+    // ------------------------------------------------- 模型健康状态方法
+
+    /** 手动触发全量检测（设置页按钮） */
+    fun recheckAllModels() {
+        viewModelScope.launch {
+            showToast("正在检测模型可用性…")
+            healthMonitor.checkAll()
+            val blocked = modelHealth.value.values.count { it.isBlocked }
+            showToast(if (blocked == 0) "所有模型均可用" else "$blocked 个模型不可用")
+        }
+    }
+
+    /** 聊天报错时触发单模型检测 */
+    fun checkModelOnChatError(providerId: String, modelId: String, errorMessage: String) {
+        viewModelScope.launch {
+            val provider = store.snapshot().providers.firstOrNull { it.id == providerId } ?: return@launch
+            healthMonitor.checkOneOnError(provider, modelId, errorMessage)
+        }
+    }
+
+    /** 查询某模型的上次检测时间（保存前判断是否超过 1 小时） */
+    fun healthCheckedAt(providerId: String, modelId: String): Long =
+        healthStore.get(providerId, modelId).checkedAt
+
+    /**
+     * 把编辑页的检测结果写进健康库。
+     * 保存时调用，让刚测出的状态立刻反映到聊天页模型列表。
+     */
+    fun recordDraftHealth(providerId: String, results: Map<String, Pair<String, String>>) {
+        if (results.isEmpty()) return
+        viewModelScope.launch {
+            results.forEach { (mid, pair) ->
+                healthStore.put(
+                    com.mindisle.app.data.health.ModelHealth(
+                        key = healthStore.keyOf(providerId, mid),
+                        status = pair.first,
+                        message = pair.second,
+                        checkedAt = System.currentTimeMillis(),
+                    )
+                )
+            }
+        }
+    }
 
     fun fetchModels(protocol: String, baseUrl: String, apiKey: String, onDone: (Result<List<String>>) -> Unit) {
         viewModelScope.launch {

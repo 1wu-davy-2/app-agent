@@ -213,5 +213,22 @@ class ModelProbe(
         const val STATUS_OK = "ok"
         const val STATUS_UNAVAILABLE = "unavailable"
         const val STATUS_MISCONFIGURED = "misconfigured"
+
+        /**
+         * 从聊天失败的报错文本判断是否属于「模型不可用」。
+         *
+         * 用于决定聊天出错后要不要触发一次即时检测——
+         * 只有上游链路问题才值得测，参数错误/额度不足测了也没意义。
+         */
+        fun isUnavailableError(message: String): Boolean {
+            val m = message.lowercase()
+            return "502" in m || "503" in m || "504" in m ||
+                "upstream_error" in m ||
+                "upstream access forbidden" in m ||
+                "服务端错误" in m ||
+                "上游" in m ||
+                "连接超时" in m ||
+                "网络连接失败" in m
+        }
     }
 }
