@@ -95,6 +95,26 @@ object ChatTools {
 
     enum class Shape { OPENAI_NESTED, FLAT_PLAIN, FLAT_TYPED, ANTHROPIC_FLAT }
 
+    /**
+     * 按协议选默认结构。这是**正确做法**，降级只是兜底。
+     *
+     * 查证各厂商文档后的结论：
+     * - **OpenAI / DeepSeek / Qwen / Kimi 的 `/v1/chat/completions`**：
+     *   tools 是 `{type:"function", function:{name, description, parameters}}`（嵌套）
+     * - **xAI Grok / OpenAI 的 `/v1/responses`**：
+     *   tools 是 `{type:"function", name, description, parameters}`（**扁平**，
+     *   三个字段直接铺在 tool 对象上）。这是最容易被忽略的差异——
+     *   把嵌套格式发给 responses 端点，网关会报 `tools.name is invalid or missing`。
+     * - **Anthropic `/v1/messages`**：`{name, description, input_schema}`（无 type）
+     */
+    fun defaultFormatFor(protocol: String): Format = when (protocol) {
+        "anthropic" -> Format.ANTHROPIC_FLAT
+        // Responses 端点必须扁平，这是 Grok / OpenAI Responses 的规范
+        "responses" -> Format.FLAT_TYPED
+        // chat/completions 用标准嵌套
+        else -> Format.FULL
+    }
+
     /** 按指定档位产出 tools 数组 */
     fun tools(format: Format): JsonArray = when (format.shape) {
         Shape.OPENAI_NESTED -> openAiNested()

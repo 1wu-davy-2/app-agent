@@ -96,8 +96,6 @@ class ImageApiClient(
 
         put("model", MODEL_ID)
         put("prompt", req.prompt)
-        put("size", req.size)
-        // 实测 quality 被接受；显式传，避免上游默认值不明确
         put("quality", "high")
         put("n", 1)
 
@@ -107,10 +105,15 @@ class ImageApiClient(
             put("frame_count", req.frameCount.coerceIn(2, 16))
             // 按 10ms 取整，夹在 20–2000
             put("frame_duration_ms", roundTo10(req.frameDurationMs))
-            // GIF 固定正方形，比例参数不生效
+            // GIF 每帧固定正方形，比例参数不生效
             put("size", "1024x1024")
-        } else if (!isEdit) {
-            // edits 端点不需要 response_format
+        } else {
+            put("size", req.size)
+        }
+
+        // 文档里 generations 与 edits 都支持 response_format，统一带上，
+        // 避免上游默认返回 b64 时白等一次大体积响应
+        if (req.kind != ImageGenRequest.KIND_GIF) {
             put("response_format", "url")
         }
 

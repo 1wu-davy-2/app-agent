@@ -232,6 +232,11 @@ class ChatRepository(
                 images = images,
                 // 只有多模态模型才注入生图工具：tool_result 里带图片，非多模态会 400
                 enableImageTool = enableImageTool && model.supportsVision,
+                // 按协议选 tools 结构：responses 要扁平，anthropic 要 input_schema，
+                // chat/completions 要嵌套。选错就会报 tools.name is invalid。
+                toolFormat = com.mindisle.app.data.remote.ChatTools.defaultFormatFor(
+                    provider.protocol.ifBlank { Protocol.OPENAI }
+                ),
             )
         )
     }

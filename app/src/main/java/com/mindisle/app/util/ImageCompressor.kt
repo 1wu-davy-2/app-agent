@@ -44,9 +44,17 @@ object ImageCompressor {
     private const val PREVIEW_EDGE = 1080
     private const val PREVIEW_QUALITY = 80
 
+    /**
+     * 压缩图片。
+     *
+     * @param forReference true 表示这张图要作为「图生图参考图」上传给生图接口，
+     *   此时固定输出 JPEG（部分生图接口不认 WebP）。聊天发图传 false 即可，
+     *   会自动在 WebP 与 JPEG 里选更小的。
+     */
     suspend fun compress(
         context: Context,
         uri: Uri,
+        forReference: Boolean = false,
     ): Result<ImagePart> = withContext(Dispatchers.IO) {
         // 当前持有的 bitmap，统一在 finally 里回收，避免中途缩放产生多份大图常驻内存
         var current: Bitmap? = null
@@ -73,7 +81,8 @@ object ImageCompressor {
 
             // 4) 主图编码：先降质，质量到底后再逐步缩小尺寸，直到落在 1.5MB 内
             var quality = START_QUALITY
-            var encoded = encodeBest(current!!, quality)
+            var encoded = if (forReference) encodeForReference(current!!, quality)
+                else encodeBest(current!!, quality)
             var rounds = 0
             while (encoded.bytes.size > MAX_BYTES && rounds++ < MAX_ROUNDS) {
                 if (quality > MIN_QUALITY) {
@@ -87,7 +96,8 @@ object ImageCompressor {
                     bmp.recycle()
                     current = smaller
                 }
-                encoded = encodeBest(current!!, quality)
+                encoded = if (forReference) encodeForReference(current!!, quality)
+                    else encodeBest(current!!, quality)
             }
 
             // 5) Base64 内联，NO_WRAP 不插入换行
@@ -109,6 +119,10 @@ object ImageCompressor {
      * WebP 与 JPEG 各编一次，取体积更小的那个。
      * WebP 对照片通常省 25-35%，但对本身已是高压缩比的图偶尔会更大，
      * 这种时候回退 JPEG 才不会「越压越大」。
+     *
+     * 注意：聊天发图用这个没问题（模型普遍接受 WebP），
+     * 但**图生图的参考图**要更保守——部分生图接口只认 PNG/JPEG，
+     * 所以参考图走 [encodeForReference] 固定输出 JPEG。
      */
     private fun encodeBest(bitmap: Bitmap, quality: Int): Encoded {
         val webp = encodeWebp(bitmap, quality)
@@ -119,6 +133,15 @@ object ImageCompressor {
             Encoded(jpeg, "image/jpeg")
         }
     }
+
+    /**
+     * 专门给「图生图参考图」用的编码：固定 JPEG。
+     *
+     * 生图接口（含 uuapi 的 /v1/images/edits）对 WebP 的支持并不统一，
+     * 有些会直接报 unsupported media type。JPEG 是各家都收的保底格式。
+     */
+    private fun encodeForReference(bitmap: Bitmap, quality: Int): Encoded =
+        Encoded(encodeJpeg(bitmap, quality), "image/jpeg")
 
     /** 读取 uri 全部字节；openInputStream 为空或读取异常时抛出可读异常 */
     private fun readAll(context: Context, uri: Uri): ByteArray {

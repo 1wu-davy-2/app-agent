@@ -89,8 +89,9 @@ fun ImageCreateScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         pickingRef = true
         scope.launch {
-            // 复用现有的压缩逻辑：长边 1600 / WebP，约 200–500KB
-            val r = com.mindisle.app.util.ImageCompressor.compress(context, uri)
+            // 复用现有的压缩逻辑；forReference=true 固定输出 JPEG，
+            // 因为部分生图接口不认 WebP
+            val r = com.mindisle.app.util.ImageCompressor.compress(context, uri, forReference = true)
             r.onSuccess { part ->
                 if (refImages.size < 16) {
                     refImages.add(part)
@@ -516,10 +517,16 @@ fun ImageCreateScreen(
             }
             Spacer(Modifier.height(10.dp))
             Text(
-                "点生成后会挂起为后台任务，你可以继续填下一个或回作品列表。完成后会弹通知。",
+                when {
+                    !textToImage && refImages.isEmpty() ->
+                        "图生图需要先上传至少一张参考图"
+                    prompt.isBlank() -> "写一句描述就能生成"
+                    else ->
+                        "点生成后会挂起为后台任务，你可以继续填下一个或回作品列表。完成后会弹通知。"
+                },
                 fontSize = 10.5.sp,
                 lineHeight = 16.sp,
-                color = ext.muted,
+                color = if (!canSubmit) ext.danger.copy(alpha = 0.85f) else ext.muted,
             )
             Spacer(Modifier.height(24.dp))
         }
