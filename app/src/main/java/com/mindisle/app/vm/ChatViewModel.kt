@@ -51,6 +51,15 @@ class ChatViewModel(
     companion object {
         /** imageWorkId 取这个值时，气泡渲染成「正在画…」占位卡 */
         const val PAINTING_PLACEHOLDER = "__painting__"
+
+        /**
+         * 已确认不支持 tools 的「baseUrl|model」组合。
+         * 进程级缓存：一旦某模型被网关拒绝过，后续对话直接不注入工具，
+         * 避免每次都要试 4 轮降级（每轮都是一次完整请求，很慢）。
+         */
+        private val toolUnsupportedModels = java.util.Collections.synchronizedSet(
+            mutableSetOf<String>()
+        )
     }
 
     /** 本轮流式开始时刻（elapsedRealtime），用于统计 AI 回复耗时 */
@@ -216,10 +225,15 @@ class ChatViewModel(
             var pendingTools: List<com.mindisle.app.data.remote.ChatTools.ToolCall> = emptyList()
 
             // ------------------------------------------------ 工具格式降级重试
-            // 不同网关对 tools 结构兼容性不同（DeepSeek 经网关会报 tools.name missing），
-            // 依次尝试三种格式，哪种不报「tools 格式错误」就用哪种。
+            // 不同网关对 tools 结构兼容性不同，逐级降级：完整 → 去 stream_options
+            // → 去 tool_choice → Anthropic 结构。全都不行就彻底放弃工具，
+            // 并把「这个模型不支持工具」记到内存，下次直接不注入，省掉 4 次重试。
+            val modelKey = "${req.baseUrl}|${req.model}"
             var format = req.toolFormat
-            var attempt = req
+            var attempt = if (modelKey in toolUnsupportedModels) {
+                req.copy(enableImageTool = false)
+            } else req
+            var gaveUpTools = false
             while (true) {
                 sb.clear(); rb.clear()
                 pendingTools = emptyList()
@@ -265,17 +279,18 @@ class ChatViewModel(
 
                 val next = if (toolFormatRejected) format.next() else null
                 if (next != null) {
-                    // 降级重试：换一种 tools 写法
+                    // 还有更保守的档位可试
                     format = next
                     attempt = attempt.copy(toolFormat = next)
                     updateLocal(placeholder.copy(content = "", reasoning = ""))
                     continue
                 }
 
-                // 不是格式问题，或者已经没有更多格式可试：如果确实因为 tools 被拒，
-                // 最后兜底去掉工具重试一次，保证对话本身能正常进行
+                // 档位用尽仍被拒 → 彻底放弃工具，让对话本身能继续。
+                // 同时记住这个模型不支持工具，下次不再白试 4 轮。
                 if (toolFormatRejected && failed) {
-                    format = format
+                    gaveUpTools = true
+                    toolUnsupportedModels.add(modelKey)
                     attempt = attempt.copy(enableImageTool = false)
                     sb.clear(); rb.clear(); failed = false; failMsg = ""
                     repo.stream(attempt).collect { ev ->
@@ -294,6 +309,11 @@ class ChatViewModel(
                     updateLocal(placeholder.copy(content = sb.toString(), reasoning = rb.toString()))
                 }
                 break
+            }
+
+            // 工具被网关拒绝：给用户一句可读说明，而不是静默不画图
+            if (gaveUpTools) {
+                appendToolNotice("当前模型/中转不支持工具调用，这一轮没法画图。换个支持 function calling 的模型试试。")
             }
 
             if (sb.isNotEmpty() || rb.isNotEmpty()) {

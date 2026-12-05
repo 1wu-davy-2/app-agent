@@ -406,16 +406,21 @@ class ChatApi(
     }
 
     private fun openAiBody(req: ChatRequest): String = buildJsonObject {
+        val fmt = req.toolFormat
         put("model", req.model)
         put("stream", true)
         put("temperature", req.temperature)
         put("top_p", req.topP)
         put("max_tokens", req.maxTokens)
-        putJsonObject("stream_options") { put("include_usage", true) }
-        // 注入工具声明（生图）：按请求里指定的格式
+        // stream_options 在部分网关与 tools 冲突，按档位决定是否发送
+        if (!req.enableImageTool || fmt.sendStreamOptions) {
+            putJsonObject("stream_options") { put("include_usage", true) }
+        }
+        // 注入工具声明（生图）：按请求里指定的档位
         if (req.enableImageTool) {
-            put("tools", ChatTools.tools(req.toolFormat))
-            put("tool_choice", "auto")
+            put("tools", ChatTools.tools(fmt))
+            // tool_choice 很多网关「接受 tools 但拒绝 tool_choice」，按档位决定
+            if (fmt.sendToolChoice) put("tool_choice", "auto")
         }
         putJsonArray("messages") {
             if (req.system.isNotBlank()) {
@@ -458,7 +463,7 @@ class ChatApi(
         put("top_p", req.topP)
         if (req.enableImageTool) {
             put("tools", ChatTools.tools(req.toolFormat))
-            put("tool_choice", "auto")
+            if (req.toolFormat.sendToolChoice) put("tool_choice", "auto")
         }
     }.toString()
 
@@ -471,7 +476,9 @@ class ChatApi(
         if (req.system.isNotBlank()) put("system", req.system)
         if (req.enableImageTool) {
             put("tools", ChatTools.tools(req.toolFormat))
-            putJsonObject("tool_choice") { put("type", "auto") }
+            if (req.toolFormat.sendToolChoice) {
+                putJsonObject("tool_choice") { put("type", "auto") }
+            }
         }
         putJsonArray("messages") {
             val turns = req.turns.filter { it.role != "system" }

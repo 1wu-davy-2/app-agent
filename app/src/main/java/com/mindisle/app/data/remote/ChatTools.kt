@@ -45,34 +45,47 @@ object ChatTools {
     // ---------------------------------------------------------------- 声明
 
     /**
-     * 工具声明的三种写法。不同网关/中转对 `tools` 结构的兼容性差异很大：
+     * 工具声明的降级梯度。
      *
-     * - [OPENAI_NESTED]：标准 OpenAI，`{type, function:{name, description, parameters}}`
-     * - [OPENAI_FLAT]：部分网关把 `name` 提到顶层，`{type, name, description, parameters}`
-     * - [ANTHROPIC_FLAT]：Anthropic 原生，`{name, description, input_schema}`
+     * 网关兼容性差异很大，实测遇到两类报错：
+     * - `400002 · tools.name is invalid or missing`：读的是顶层 name，不认嵌套的 function.name
+     * - `400001 · rejected by an internal MaaS component`：整个请求结构校验失败
+     *   常见原因：工具名含非法字符、`tool_choice` 被拒、`stream_options` 与 tools 冲突
      *
-     * 实测：DeepSeek 经某些网关会报 `tools.name is invalid or missing`（400002），
-     * 说明它读的是顶层的 name，而不是嵌套的 function.name。
-     * 所以按顺序降级重试，直到有一种被接受。
+     * 所以按「先保守后激进」的顺序尝试：每种档位逐步剥离可能引起冲突的字段，
+     * 只要能跑通就用那一档。
      */
-    enum class Format {
-        OPENAI_NESTED,
-        OPENAI_FLAT,
-        ANTHROPIC_FLAT;
+    enum class Format(
+        /** 是否发 tool_choice */
+        val sendToolChoice: Boolean,
+        /** 是否发 stream_options */
+        val sendStreamOptions: Boolean,
+        /** 用哪种结构 */
+        val shape: Shape,
+    ) {
+        /** 标准 OpenAI，什么都不省 */
+        FULL(true, true, Shape.OPENAI_NESTED),
+        /** 去掉 stream_options（部分网关认为与 tools 冲突） */
+        NO_STREAM_OPTIONS(true, false, Shape.OPENAI_NESTED),
+        /** 再去掉 tool_choice（很多网关「接受 tools 但拒绝 tool_choice」） */
+        NO_CHOICE(false, false, Shape.OPENAI_NESTED),
+        /** 换成 Anthropic 扁平结构 + 无 choice */
+        ANTHROPIC_FLAT(false, false, Shape.ANTHROPIC_FLAT);
 
-        /** 下一个降级候选，没有则返回 null */
         fun next(): Format? = when (this) {
-            OPENAI_NESTED -> OPENAI_FLAT
-            OPENAI_FLAT -> ANTHROPIC_FLAT
+            FULL -> NO_STREAM_OPTIONS
+            NO_STREAM_OPTIONS -> NO_CHOICE
+            NO_CHOICE -> ANTHROPIC_FLAT
             ANTHROPIC_FLAT -> null
         }
     }
 
-    /** 按指定格式产出 tools 数组 */
-    fun tools(format: Format): JsonArray = when (format) {
-        Format.OPENAI_NESTED -> openAiNested()
-        Format.OPENAI_FLAT -> openAiFlat()
-        Format.ANTHROPIC_FLAT -> anthropicFlat()
+    enum class Shape { OPENAI_NESTED, ANTHROPIC_FLAT }
+
+    /** 按指定档位产出 tools 数组 */
+    fun tools(format: Format): JsonArray = when (format.shape) {
+        Shape.OPENAI_NESTED -> openAiNested()
+        Shape.ANTHROPIC_FLAT -> anthropicFlat()
     }
 
     /** 标准 OpenAI：function 包一层 */
@@ -87,16 +100,6 @@ object ChatTools {
         })
     }
 
-    /** 扁平：name/description/parameters 都在顶层，同时保留 type */
-    private fun openAiFlat(): JsonArray = buildJsonArray {
-        add(buildJsonObject {
-            put("type", "function")
-            put("name", TOOL_GENERATE_IMAGE)
-            put("description", DESCRIPTION)
-            put("parameters", parametersSchema())
-        })
-    }
-
     /** Anthropic 原生：input_schema 而不是 parameters */
     private fun anthropicFlat(): JsonArray = buildJsonArray {
         add(buildJsonObject {
@@ -106,7 +109,7 @@ object ChatTools {
         })
     }
 
-    /** 参数 schema，三种格式共用 */
+    /** 参数 schema，两种结构共用 */
     private fun parametersSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {
@@ -118,19 +121,37 @@ object ChatTools {
         putJsonArray("required") { add(kotlinx.serialization.json.JsonPrimitive("prompt")) }
     }
 
-    /** 兼容旧调用点：默认用标准嵌套格式 */
+    /** 兼容旧调用点 */
     fun openAiTools(): JsonArray = openAiNested()
 
-    /** 兼容旧调用点：Anthropic 原生格式 */
+    /** 兼容旧调用点 */
     fun anthropicTools(): JsonArray = anthropicFlat()
 
-    /** 判断一条错误是否属于「tools 格式不被接受」，可用于触发降级重试 */
+    /**
+     * 判断一条错误是否值得「换个档位重试」。
+     *
+     * 覆盖两类：tools 结构类错误（400002）、以及网关通用校验失败（400001）。
+     * 但要排除鉴权、额度、网络、上下文超长这些「换格式也没用」的错误。
+     */
     fun isToolFormatError(message: String): Boolean {
         val m = message.lowercase()
+
+        // 这些错误跟 tools 格式无关，重试没意义
+        val unrelated = listOf(
+            "api key", "api_key", "unauthorized", "额度", "余额",
+            "timeout", "超时", "网络连接失败", "上下文过长",
+            "model_not_found", "模型不存在",
+        )
+        if (unrelated.any { it in m }) return false
+
+        // 400001：网关通用校验失败——只要请求里带了 tools 就值得换档试
+        if ("400001" in m || "internal maas component" in m || "read body failed" in m) return true
+
+        // 400002 / tools.name 类
         val mentionsTools = "tools" in m || "tool" in m
         val mentionsName = "name" in m
-        val formatHint = "invalid" in m || "missing" in m || "invalid_request" in m ||
-            "deserialize" in m || "400002" in m || "schema" in m
+        val formatHint = "invalid" in m || "missing" in m || "deserialize" in m ||
+            "400002" in m || "schema" in m || "packy_invalid" in m
         return mentionsTools && mentionsName && formatHint
     }
 
