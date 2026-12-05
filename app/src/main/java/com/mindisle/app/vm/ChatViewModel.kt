@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mindisle.app.data.db.MessageEntity
+import com.mindisle.app.data.model.ChatTurn
 import com.mindisle.app.data.model.ImagePart
 import com.mindisle.app.data.model.Role
 import com.mindisle.app.data.model.Skill
@@ -333,11 +334,13 @@ class ChatViewModel(
 
             if (!failed && imageCall != null) {
                 val gen = imageRepo
+                // 工具结果文本：会作为 tool_result 回填给模型，让它接着说话
+                var toolResultText: String? = null
+
                 if (imagePrompt == null) {
-                    // 参数没解析出来，给模型一个可读的错误，让它继续说话
-                    appendToolNotice("工具调用参数异常，本次未生成图片")
+                    toolResultText = "工具参数解析失败，本次没有生成图片。"
                 } else if (!imageToolAvailable || gen == null) {
-                    appendToolNotice("当前模型未开启多模态，生图工具不可用")
+                    toolResultText = "生图能力当前不可用（模型未开启多模态或未配置 Key）。"
                 } else {
                     // 1) 立刻插入「正在画…」占位消息
                     val paintId = UUID.randomUUID().toString()
@@ -380,11 +383,64 @@ class ChatViewModel(
                                 turnId = assistantId,
                             )
                         )
+                        // 回填给模型的工具结果：只说「画好了 + 提示词」，
+                        // 不带 Base64，避免上下文暴涨（图片已作为独立气泡给用户看）
+                        toolResultText = "已生成图片并展示给用户。图片提示词：${imagePrompt.take(200)}"
                     }.onFailure { e ->
-                        // 失败也要把占位卡去掉，换成一条提示
                         repo.deleteMessage(paintId)
-                        appendToolNotice(e.message ?: "图片生成失败")
+                        toolResultText = "生图失败：${e.message ?: "未知错误"}"
                     }
+                }
+
+                // 3) 关键一步：把工具结果回填，再请求一次模型让它说最终的话。
+                // 不做这一步，AI 气泡就是空的——因为第一轮只返回了 tool_calls。
+                if (toolResultText != null) {
+                    val followReq = attempt.copy(
+                        turns = attempt.turns + listOf(
+                            ChatTurn(role = "assistant", content = sb.toString()),
+                            ChatTurn(role = "user", content = "（工具执行结果）$toolResultText"),
+                        ),
+                        // 第二轮不再注入工具，避免它反复画
+                        enableImageTool = false,
+                    )
+                    val followSb = StringBuilder()
+                    val followRb = StringBuilder()
+                    var followFailed = false
+                    repo.stream(followReq).collect { ev ->
+                        when (ev) {
+                            is StreamEvent.Delta -> {
+                                followSb.append(ev.text)
+                                val t = System.currentTimeMillis()
+                                if (t - lastFlush > 40) {
+                                    lastFlush = t
+                                    updateLocal(
+                                        placeholder.copy(
+                                            content = (sb.toString() + followSb.toString()),
+                                            reasoning = rb.toString(),
+                                        )
+                                    )
+                                }
+                            }
+                            is StreamEvent.Reasoning -> followRb.append(ev.text)
+                            is StreamEvent.Usage -> {
+                                promptTok += ev.promptTokens
+                                compTok += ev.completionTokens
+                            }
+                            is StreamEvent.Completed -> Unit
+                            is StreamEvent.Failed -> { followFailed = true }
+                            is StreamEvent.ToolCalls -> Unit
+                        }
+                    }
+                    // 把第二轮文本接到第一轮后面
+                    if (followSb.isNotEmpty()) {
+                        if (sb.isNotEmpty()) sb.append("\n\n")
+                        sb.append(followSb)
+                    }
+                    if (followRb.isNotEmpty()) {
+                        if (rb.isNotEmpty()) rb.append("\n")
+                        rb.append(followRb)
+                    }
+                    updateLocal(placeholder.copy(content = sb.toString(), reasoning = rb.toString()))
                 }
             }
 

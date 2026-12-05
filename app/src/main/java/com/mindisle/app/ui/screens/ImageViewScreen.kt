@@ -47,6 +47,7 @@ import com.mindisle.app.ui.components.LocalImageBox
 import com.mindisle.app.ui.components.Pill
 import com.mindisle.app.ui.theme.LocalExtendedColors
 import com.mindisle.app.vm.AppViewModel
+import kotlinx.coroutines.launch
 
 /** 单张作品查看：大图 + 提示词 + 保存 / 重新编辑 */
 @Composable
@@ -57,6 +58,8 @@ fun ImageViewScreen(
     onReEdit: (String) -> Unit,
 ) {
     val ext = LocalExtendedColors.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val works by vm.imageWorks.collectAsStateWithLifecycle(initialValue = emptyList())
     val work = works.firstOrNull { it.id == workId }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -184,7 +187,29 @@ fun ImageViewScreen(
             }
             Spacer(Modifier.height(16.dp))
 
-            // 重新编辑：回填原提示词与参数
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, ext.hairline, RoundedCornerShape(12.dp))
+                    .clickable {
+                        scope.launch {
+                            val ok = com.mindisle.app.util.GallerySaver.saveFile(
+                                context, work.filePath
+                            )
+                            vm.showToast(
+                                if (ok) "已保存到相册 · Pictures/MindIsle"
+                                else "保存失败，请检查相册权限"
+                            )
+                        }
+                    },
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("⬇ 保存到相册", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
+            }
             Row(
                 Modifier
                     .fillMaxWidth()

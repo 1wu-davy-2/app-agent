@@ -32,6 +32,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -53,6 +56,8 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ListAlt
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -458,15 +463,37 @@ fun ChatScreen(
                     }
                 }
             }
-            Icon(
-                Icons.Rounded.Tune, "对话设置",
-                tint = ext.muted,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable { showSettingsSheet = true }
-                    .padding(9.dp)
-                    .size(19.dp),
-            )
+            // 对话设置：包含系统提示词 + 技能开关 + 角色参数。
+            // 有启用技能时在图标右上角显示数量，让用户知道这里能改技能。
+            Box {
+                Icon(
+                    Icons.Rounded.Tune, "对话设置",
+                    tint = if (skillIds.isEmpty()) ext.muted else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { showSettingsSheet = true }
+                        .padding(9.dp)
+                        .size(19.dp),
+                )
+                if (skillIds.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 4.dp, end = 3.dp)
+                            .size(13.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            skillIds.size.toString(),
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    }
+                }
+            }
             Icon(
                 Icons.Rounded.MoreHoriz, "更多",
                 tint = ext.muted,
@@ -480,7 +507,18 @@ fun ChatScreen(
         HairlineDivider()
 
         // ---------------------------------------------------------- 消息列表
-        Box(Modifier.weight(1f)) {
+        // 点击空白处清除文本选中态：SelectionContainer 本身不会响应空白点击，
+        // 这里用 pointerInput 捕获短按，并通过递增 selResetKey 强制消息区重组，
+        // 重组后旧的选区状态被丢弃，视觉上就是取消选中。
+        var selResetKey by remember { mutableIntStateOf(0) }
+        Box(
+            Modifier
+                .weight(1f)
+                .pointerInput(Unit) {
+                    detectTapGestures(onTap = { selResetKey++ })
+                }
+        ) {
+            androidx.compose.runtime.key(selResetKey) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -557,6 +595,7 @@ fun ChatScreen(
                     )
                 }
             }
+            }  // key(selResetKey)
 
             // 提问导航浮层：把本会话里所有用户提问列成一列，点一下跳到那条消息
             androidx.compose.animation.AnimatedVisibility(
@@ -889,43 +928,47 @@ fun ChatScreen(
     }
 
     // ---------------------------------------------------------- 标题菜单
-    DropdownMenu(
-        expanded = showTitleMenu,
-        onDismissRequest = { showTitleMenu = false },
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-    ) {
-        DropdownMenuItem(
-            text = { Text("提问导航") },
-            leadingIcon = { Icon(Icons.Rounded.ListAlt, null, Modifier.size(18.dp)) },
-            onClick = { showTitleMenu = false; showQuestionNav = true },
-        )
-        DropdownMenuItem(
-            text = { Text("编辑系统提示词") },
-            onClick = { showTitleMenu = false; showSettingsSheet = true },
-        )
-        DropdownMenuItem(
-            text = { Text("导入文档内容") },
-            onClick = { showTitleMenu = false; showImportSheet = true },
-        )
-        DropdownMenuItem(
-            text = { Text("导出为 Markdown 文件") },
-            onClick = {
-                showTitleMenu = false
-                val text = exportMarkdown(conv, messages)
-                val name = (conv?.title ?: "对话")
-                    .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                    .take(60) + ".md"
-                startExport(name to text)
-            },
-        )
-        DropdownMenuItem(
-            text = { Text("清空消息") },
-            onClick = {
-                showTitleMenu = false
-                messages.forEach { chatVm.deleteMessage(it.id) }
-            },
-        )
+    // 用 Dialog 而不是 DropdownMenu：DropdownMenu 需要锚点，这里没有，
+    // 会默认弹到屏幕左下角。Dialog 居中更符合「设置菜单」的预期。
+    if (showTitleMenu) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { showTitleMenu = false },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = true
+            ),
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(vertical = 6.dp)
+            ) {
+                TitleMenuItem(Icons.Rounded.ListAlt, "提问导航") {
+                    showTitleMenu = false; showQuestionNav = true
+                }
+                TitleMenuItem(Icons.Rounded.Edit, "编辑系统提示词") {
+                    showTitleMenu = false; showSettingsSheet = true
+                }
+                TitleMenuItem(Icons.Rounded.Description, "导入文档内容") {
+                    showTitleMenu = false; showImportSheet = true
+                }
+                TitleMenuItem(Icons.Rounded.Download, "导出为 Markdown 文件") {
+                    showTitleMenu = false
+                    val text = exportMarkdown(conv, messages)
+                    val name = (conv?.title ?: "对话")
+                        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                        .take(60) + ".md"
+                    startExport(name to text)
+                }
+                TitleMenuItem(Icons.Rounded.DeleteSweep, "清空消息", danger = true) {
+                    showTitleMenu = false
+                    messages.forEach { chatVm.deleteMessage(it.id) }
+                }
+            }
+        }
     }
+
 
     // ---------------------------------------------------------- 模型切换
     if (showModelPicker) {
@@ -1109,6 +1152,8 @@ private fun GeneratedImageCard(
     val ext = LocalExtendedColors.current
     // 用一个轻量的全局查询：通过 LocalContext 拿不到 VM，改用 CompositionLocal 传
     val vm = LocalAppViewModel.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val works by vm.imageWorks.collectAsStateWithLifecycle(initialValue = emptyList())
     val work = works.firstOrNull { it.id == workId }
 
@@ -1143,6 +1188,25 @@ private fun GeneratedImageCard(
                     color = ext.muted,
                 )
                 Spacer(Modifier.weight(1f))
+                Text(
+                    "保存",
+                    fontSize = 9.5.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .clickable {
+                            scope.launch {
+                                val ok = com.mindisle.app.util.GallerySaver.saveFile(
+                                    context, work.filePath
+                                )
+                                vm.showToast(
+                                    if (ok) "已保存到相册" else "保存失败，请检查相册权限"
+                                )
+                            }
+                        }
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+                Spacer(Modifier.width(4.dp))
                 Text(
                     "删除",
                     fontSize = 9.5.sp,
@@ -1232,7 +1296,14 @@ private fun MessageBubble(
     // 只有「导入的文档」才渲染成文件卡片；普通超长文本仍按长消息处理
     val isDocMessage = isUser && m.sourceLabel.isNotBlank()
     val compactDoc = isDocMessage || m.content.length > 2000
+    // 思考过程折叠状态：生成中自动展开，结束后自动收起。
+    // userTouched 记录用户是否手动点过——点过之后就不再自动干预，尊重用户选择。
     var showReasoning by remember { mutableStateOf(false) }
+    var userTouchedReasoning by remember { mutableStateOf(false) }
+    LaunchedEffect(isStreaming, m.reasoning.isNotBlank()) {
+        if (userTouchedReasoning) return@LaunchedEffect
+        showReasoning = isStreaming && m.reasoning.isNotBlank()
+    }
     var actionsExpanded by remember { mutableStateOf(false) }
     // 点击预览：文档全屏阅读 / 图片全屏放大
     var previewDoc by remember { mutableStateOf(false) }
@@ -1295,7 +1366,10 @@ private fun MessageBubble(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color.Black.copy(alpha = 0.04f))
-                        .clickable { showReasoning = !showReasoning }
+                        .clickable {
+                            userTouchedReasoning = true
+                            showReasoning = !showReasoning
+                        }
                         .padding(9.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2143,8 +2217,7 @@ private fun ImportToChatSheet(
 
 // ------------------------------------------------------------------ 导出
 
-private fun exportMarkdown(
-    conv: ConversationEntity?,
+private fun exportMarkdown(    conv: ConversationEntity?,
     messages: List<MessageEntity>,
 ): String {
     val sb = StringBuilder()
@@ -2306,5 +2379,28 @@ private fun ModelSwitchSheet(
                 Text("管理模型配置", fontSize = 12.5.sp, color = ext.muted)
             }
         }
+    }
+}
+
+/** 标题菜单里的一行：图标 + 文字，可选危险色 */
+@Composable
+private fun TitleMenuItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    danger: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val ext = LocalExtendedColors.current
+    val tint = if (danger) ext.danger else MaterialTheme.colorScheme.onSurface
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(label, fontSize = 14.sp, color = tint)
     }
 }
