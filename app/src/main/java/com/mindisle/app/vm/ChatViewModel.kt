@@ -22,6 +22,10 @@ import java.util.UUID
 class ChatViewModel(
     private val repo: ChatRepository,
     private val convId: String,
+    /** 生图仓库：聊天里的生图工具复用同一套生成与落盘逻辑 */
+    private val imageRepo: com.mindisle.app.data.repo.ImageRepository? = null,
+    /** 当前模型是否可注入生图工具（需支持多模态 + 已配置生图 Key） */
+    private val imageToolAvailable: Boolean = false,
 ) : ViewModel() {
 
     private val _messages = MutableStateFlow<List<MessageEntity>>(emptyList())
@@ -43,6 +47,11 @@ class ChatViewModel(
 
     /** 本地尚未落库的流式消息（占位/增量），优先级高于数据库 */
     private var localStreaming: MessageEntity? = null
+
+    companion object {
+        /** imageWorkId 取这个值时，气泡渲染成「正在画…」占位卡 */
+        const val PAINTING_PLACEHOLDER = "__painting__"
+    }
 
     /** 本轮流式开始时刻（elapsedRealtime），用于统计 AI 回复耗时 */
     private var streamStartedAt: Long = 0L
@@ -177,7 +186,14 @@ class ChatViewModel(
             }
 
             val history = repo.messages(convId).first().filter { it.id != assistantId }
-            val req = repo.buildRequest(conv, history, role, skills, images).getOrElse { e ->
+            val req = repo.buildRequest(
+                conv = conv,
+                history = history,
+                role = role,
+                skills = skills,
+                images = images,
+                enableImageTool = imageToolAvailable && imageRepo != null,
+            ).getOrElse { e ->
                 val msg = e.message ?: "请求构建失败"
                 finishStream(
                     assistantId,
@@ -196,6 +212,8 @@ class ChatViewModel(
             var failed = false
             var failMsg = ""
             var lastFlush = 0L
+            // 本轮累积到的工具调用
+            var pendingTools: List<com.mindisle.app.data.remote.ChatTools.ToolCall> = emptyList()
 
             repo.stream(req).collect { ev ->
                 when (ev) {
@@ -225,6 +243,74 @@ class ChatViewModel(
                         failed = true
                         failMsg = ev.message
                     }
+                    is StreamEvent.ToolCalls -> {
+                        pendingTools = ev.calls
+                    }
+                }
+            }
+
+            // ---------------------------------------------------- 工具执行
+            // 方案 A：AI 说完这一轮，图片作为独立消息追加在后面。
+            // 只处理生图工具，且一轮最多一次。
+            val imageCall = pendingTools.firstOrNull {
+                it.name == com.mindisle.app.data.remote.ChatTools.TOOL_GENERATE_IMAGE
+            }
+            val imagePrompt = imageCall?.prompt()
+
+            if (!failed && imageCall != null) {
+                val gen = imageRepo
+                if (imagePrompt == null) {
+                    // 参数没解析出来，给模型一个可读的错误，让它继续说话
+                    appendToolNotice("工具调用参数异常，本次未生成图片")
+                } else if (!imageToolAvailable || gen == null) {
+                    appendToolNotice("当前模型未开启多模态，生图工具不可用")
+                } else {
+                    // 1) 立刻插入「正在画…」占位消息
+                    val paintId = UUID.randomUUID().toString()
+                    val paintAt = placeholder.createdAt + 1
+                    repo.addMessage(
+                        MessageEntity(
+                            id = paintId,
+                            conversationId = convId,
+                            role = "assistant",
+                            content = "",
+                            createdAt = paintAt,
+                            modelLabel = conv.modelLabel,
+                            imageWorkId = PAINTING_PLACEHOLDER,
+                            turnId = assistantId,
+                        )
+                    )
+
+                    // 2) 同步生图（会等 30 秒左右）
+                    val genResult = gen.generateForTool(imagePrompt) { _ ->
+                        updateLocal(
+                            placeholder.copy(
+                                content = sb.toString(),
+                                reasoning = rb.toString(),
+                            )
+                        )
+                    }
+
+                    genResult.onSuccess { r ->
+                        // 占位消息替换为真实图片消息
+                        repo.deleteMessage(paintId)
+                        repo.addMessage(
+                            MessageEntity(
+                                id = UUID.randomUUID().toString(),
+                                conversationId = convId,
+                                role = "assistant",
+                                content = "",
+                                createdAt = paintAt,
+                                modelLabel = conv.modelLabel,
+                                imageWorkId = r.workId,
+                                turnId = assistantId,
+                            )
+                        )
+                    }.onFailure { e ->
+                        // 失败也要把占位卡去掉，换成一条提示
+                        repo.deleteMessage(paintId)
+                        appendToolNotice(e.message ?: "图片生成失败")
+                    }
                 }
             }
 
@@ -237,6 +323,23 @@ class ChatViewModel(
                 errorMessage = if (failed) failMsg else "",
             )
             finishStream(assistantId, finalMsg, failed && finalMsg.content.isBlank(), failMsg, durationMs = elapsedSinceStart())
+        }
+    }
+
+    /** 在本轮里追加一条「系统提示」样式的 assistant 消息（工具失败的说明） */
+    private suspend fun appendToolNotice(text: String) {
+        runCatching {
+            repo.addMessage(
+                MessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = convId,
+                    role = "assistant",
+                    content = text,
+                    createdAt = System.currentTimeMillis(),
+                    failed = true,
+                    errorMessage = text,
+                )
+            )
         }
     }
 

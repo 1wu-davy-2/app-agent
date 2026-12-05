@@ -81,6 +81,15 @@ val LocalBackConsumed = compositionLocalOf<MutableState<BackConsumed>> {
     mutableStateOf(BackConsumed("", false))
 }
 
+/**
+ * 全局 AppViewModel 提供者。
+ * 少数深层嵌套的 Composable（如聊天气泡里的生成图片卡片）拿不到 vm 参数，
+ * 通过这个 CompositionLocal 取，避免把 vm 一层层往下传。
+ */
+val LocalAppViewModel = androidx.compose.runtime.compositionLocalOf<AppViewModel> {
+    error("LocalAppViewModel 未提供")
+}
+
 sealed interface Screen {
     /** 带底部导航的主容器 */
     data object Tabs : Screen
@@ -169,7 +178,10 @@ fun RootScreen(vm: AppViewModel) {
     }
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-      CompositionLocalProvider(LocalBackConsumed provides backConsumed) {
+      CompositionLocalProvider(
+          LocalBackConsumed provides backConsumed,
+          LocalAppViewModel provides vm,
+      ) {
         AnimatedContent(
             targetState = current,
             transitionSpec = {

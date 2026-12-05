@@ -193,6 +193,7 @@ class ChatRepository(
         role: Role?,
         skills: List<Skill>,
         images: List<ImagePart> = emptyList(),
+        enableImageTool: Boolean = false,
     ): Result<ChatRequest> {
         val root = store.snapshot()
         val provider = root.providers.firstOrNull { it.id == conv.providerId }
@@ -229,6 +230,8 @@ class ChatRepository(
                 maxTokens = model.maxOutputTokens,
                 extraHeaders = provider.extraHeaders,
                 images = images,
+                // 只有多模态模型才注入生图工具：tool_result 里带图片，非多模态会 400
+                enableImageTool = enableImageTool && model.supportsVision,
             )
         )
     }

@@ -108,6 +108,7 @@ import com.mindisle.app.ui.components.HairlineDivider
 import com.mindisle.app.ui.components.MarkdownText
 import com.mindisle.app.ui.components.Pill
 import com.mindisle.app.ui.components.TypingDots
+import com.mindisle.app.ui.LocalAppViewModel
 import com.mindisle.app.ui.theme.LocalExtendedColors
 import com.mindisle.app.util.ChatImporter
 import com.mindisle.app.util.DisplayNames
@@ -128,7 +129,14 @@ fun ChatScreen(
     val ext = LocalExtendedColors.current
     val root by vm.root.collectAsStateWithLifecycle()
     val chatVm: ChatViewModel = viewModel(key = "chat_$convId") {
-        ChatViewModel(vm.repo, convId)
+        ChatViewModel(
+            repo = vm.repo,
+            convId = convId,
+            imageRepo = vm.imageRepo,
+            // 是否真正注入工具由 buildRequest 按 supportsVision 再判一次，
+            // 这里只表示「App 具备生图能力」
+            imageToolAvailable = true,
+        )
     }
     val messages by chatVm.messages.collectAsStateWithLifecycle()
     val streaming by chatVm.streaming.collectAsStateWithLifecycle()
@@ -1007,6 +1015,199 @@ fun ChatScreen(
     }
 }
 
+// ------------------------------------------------------------------ 生图结果气泡
+
+/**
+ * AI 生成图片的消息气泡。
+ *
+ * 两种状态：
+ * - `imageWorkId == PAINTING_PLACEHOLDER`：显示「正在画…」占位卡
+ * - 其他：显示真实图片，点开可全屏看原图
+ */
+@Composable
+private fun GeneratedImageBubble(
+    m: MessageEntity,
+    roleEmoji: String,
+    onDelete: () -> Unit,
+) {
+    val ext = LocalExtendedColors.current
+    val isPainting = m.imageWorkId == ChatViewModel.PAINTING_PLACEHOLDER
+    var showPreview by remember { mutableStateOf(false) }
+
+    // 从作品列表里找到这张图
+    val works = remember { mutableStateOf<List<com.mindisle.app.data.db.ImageWorkEntity>>(emptyList()) }
+
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+        Box(
+            Modifier
+                .padding(top = 2.dp)
+                .size(28.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(roleEmoji.ifBlank { "💬" }, fontSize = 13.sp)
+        }
+        Spacer(Modifier.width(9.dp))
+
+        if (isPainting) {
+            // 占位卡：转圈 + 提示
+            Column(
+                Modifier
+                    .widthIn(max = 190.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.05f))
+                    .border(
+                        1.5.dp,
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
+                        RoundedCornerShape(13.dp),
+                    )
+                    .padding(horizontal = 20.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.5.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(9.dp))
+                Text(
+                    "正在画…",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text("约 30 秒", fontSize = 9.5.sp, color = ext.muted)
+            }
+        } else {
+            // 真实图片：从 image_works 里查路径
+            GeneratedImageCard(
+                workId = m.imageWorkId,
+                onOpen = { showPreview = true },
+                onDelete = onDelete,
+            )
+        }
+    }
+
+    if (showPreview && !isPainting) {
+        // 复用已有的全屏图片查看（传作品文件路径的 Base64 太重，这里直接用文件预览）
+        ImageFilePreviewDialog(
+            workId = m.imageWorkId,
+            onDismiss = { showPreview = false },
+        )
+    }
+}
+
+/** 图片卡片：加载 image_works 里的文件并展示 */
+@Composable
+private fun GeneratedImageCard(
+    workId: String,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val ext = LocalExtendedColors.current
+    // 用一个轻量的全局查询：通过 LocalContext 拿不到 VM，改用 CompositionLocal 传
+    val vm = LocalAppViewModel.current
+    val works by vm.imageWorks.collectAsStateWithLifecycle(initialValue = emptyList())
+    val work = works.firstOrNull { it.id == workId }
+
+    Column(
+        Modifier
+            .widthIn(max = 200.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, ext.hairline, RoundedCornerShape(13.dp))
+            .clickable { onOpen() }
+    ) {
+        if (work != null) {
+            com.mindisle.app.ui.components.LocalImageBox(
+                filePath = work.filePath,
+                aspectRatio = if (work.width > 0 && work.height > 0)
+                    work.width.toFloat() / work.height.toFloat() else 3f / 4f,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                com.mindisle.app.ui.components.Pill(
+                    "PNG",
+                    color = MaterialTheme.colorScheme.primary,
+                    filled = true,
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    "${work.width}×${work.height}",
+                    fontSize = 9.5.sp,
+                    color = ext.muted,
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "删除",
+                    fontSize = 9.5.sp,
+                    color = ext.danger.copy(alpha = 0.8f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .clickable { onDelete() }
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+            }
+        } else {
+            Box(
+                Modifier.fillMaxWidth().height(140.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("图片已删除", fontSize = 11.sp, color = ext.muted)
+            }
+        }
+    }
+}
+
+/** 全屏查看生成的原图（按文件路径读，不经过 Base64） */
+@Composable
+private fun ImageFilePreviewDialog(
+    workId: String,
+    onDismiss: () -> Unit,
+) {
+    val vm = LocalAppViewModel.current
+    val works by vm.imageWorks.collectAsStateWithLifecycle(initialValue = emptyList())
+    val work = works.firstOrNull { it.id == workId }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.96f))
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            if (work != null) {
+                com.mindisle.app.ui.components.LocalImageBox(
+                    filePath = work.filePath,
+                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            Icon(
+                Icons.Rounded.Close, "关闭",
+                tint = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(14.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .clickable { onDismiss() }
+                    .padding(8.dp)
+                    .size(20.dp),
+            )
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 消息气泡
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -1039,6 +1240,16 @@ private fun MessageBubble(
     // 只有 AI 回复且拿到了用量/耗时才显示底部信息，用户消息保持干净
     val hasMetrics = !isUser && !isStreaming &&
         (m.completionTokens > 0 || m.promptTokens > 0 || m.durationMs > 0)
+
+    // 生图结果消息：单独渲染成图片卡片，不走文字气泡
+    if (m.imageWorkId.isNotBlank()) {
+        GeneratedImageBubble(
+            m = m,
+            roleEmoji = roleEmoji,
+            onDelete = onDelete,
+        )
+        return
+    }
 
     Row(
         Modifier.fillMaxWidth(),

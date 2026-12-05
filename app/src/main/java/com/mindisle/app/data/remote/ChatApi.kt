@@ -120,6 +120,15 @@ class ChatApi(
         var finished = false
         var promptTokens = 0
         var completionTokens = 0
+        // 工具调用累积器：分片到达，流结束统一发出
+        val toolAcc = ChatTools.Accumulator()
+        // 流结束时把累积到的工具调用一次性发出（空则不发）
+        val emitToolCalls = {
+            if (!toolAcc.isEmpty()) {
+                val calls = toolAcc.finish()
+                if (calls.isNotEmpty()) trySend(StreamEvent.ToolCalls(calls))
+            }
+        }
 
         val listener = object : EventSourceListener() {
             override fun onEvent(es: EventSource, id: String?, type: String?, data: String) {
@@ -127,6 +136,7 @@ class ChatApi(
                 if (data == "[DONE]") {
                     if (!finished) {
                         finished = true
+                        emitToolCalls()
                         trySend(StreamEvent.Usage(promptTokens, completionTokens))
                         trySend(StreamEvent.Completed)
                     }
@@ -147,6 +157,19 @@ class ChatApi(
                         }
                         close()
                         return
+                    }
+
+                    // 工具调用分片：先累积，不立刻发出
+                    runCatching {
+                        when (req.protocol) {
+                            Protocol.ANTHROPIC -> accumulateAnthropicTool(obj, toolAcc)
+                            Protocol.RESPONSES -> accumulateResponsesTool(obj, eventType, toolAcc)
+                            else -> (obj["choices"] as? JsonArray)?.forEach { c ->
+                                (c as? JsonObject)?.let { co ->
+                                    (co["delta"] as? JsonObject)?.let { toolAcc.addOpenAiDelta(it) }
+                                }
+                            }
+                        }
                     }
 
                     when (req.protocol) {
@@ -173,6 +196,7 @@ class ChatApi(
                         } == true
                     if (done && !finished) {
                         finished = true
+                        emitToolCalls()
                         trySend(StreamEvent.Usage(promptTokens, completionTokens))
                         trySend(StreamEvent.Completed)
                         close()
@@ -183,6 +207,7 @@ class ChatApi(
             override fun onClosed(es: EventSource) {
                 if (!finished) {
                     finished = true
+                    emitToolCalls()
                     trySend(StreamEvent.Usage(promptTokens, completionTokens))
                     trySend(StreamEvent.Completed)
                 }
@@ -208,6 +233,51 @@ class ChatApi(
         val source = EventSources.createFactory(client).newEventSource(rb.build(), listener)
         awaitClose { source.cancel() }
     }.flowOn(Dispatchers.IO)
+
+    // ---------------------------------------------------------------- 工具累积
+
+    /** Anthropic: content_block_start(tool_use) + input_json_delta */
+    private fun accumulateAnthropicTool(obj: JsonObject, acc: ChatTools.Accumulator) {
+        when (obj["type"]?.jsonPrimitive?.contentOrNullSafe()) {
+            "content_block_start" -> {
+                val block = obj["content_block"] as? JsonObject ?: return
+                if (block["type"]?.jsonPrimitive?.contentOrNullSafe() != "tool_use") return
+                val id = block["id"]?.jsonPrimitive?.contentOrNullSafe().orEmpty()
+                val name = block["name"]?.jsonPrimitive?.contentOrNullSafe().orEmpty()
+                val input = block["input"] as? JsonObject
+                acc.startAnthropicBlock(id, name, input)
+            }
+            "content_block_delta" -> {
+                val delta = obj["delta"] as? JsonObject ?: return
+                if (delta["type"]?.jsonPrimitive?.contentOrNullSafe() != "input_json_delta") return
+                val partial = delta["partial_json"]?.jsonPrimitive?.contentOrNullSafe().orEmpty()
+                val idx = obj["index"]?.jsonPrimitive?.contentOrNullSafe()?.toIntOrNull() ?: 0
+                acc.appendAnthropicJson(idx, partial)
+            }
+        }
+    }
+
+    /** Responses API: function_call_arguments.delta */
+    private fun accumulateResponsesTool(
+        obj: JsonObject,
+        eventType: String?,
+        acc: ChatTools.Accumulator,
+    ) {
+        when (eventType) {
+            "response.output_item.added" -> {
+                val item = obj["item"] as? JsonObject ?: return
+                if (item["type"]?.jsonPrimitive?.contentOrNullSafe() != "function_call") return
+                val id = item["id"]?.jsonPrimitive?.contentOrNullSafe().orEmpty()
+                val name = item["name"]?.jsonPrimitive?.contentOrNullSafe().orEmpty()
+                acc.appendResponsesDelta(id, name, "")
+            }
+            "response.function_call_arguments.delta" -> {
+                val id = obj["item_id"]?.jsonPrimitive?.contentOrNullSafe().orEmpty()
+                val partial = obj["delta"]?.jsonPrimitive?.contentOrNullSafe().orEmpty()
+                acc.appendResponsesDelta(id, null, partial)
+            }
+        }
+    }
 
     // ---------------------------------------------------------------- 协议解析
 
@@ -342,6 +412,11 @@ class ChatApi(
         put("top_p", req.topP)
         put("max_tokens", req.maxTokens)
         putJsonObject("stream_options") { put("include_usage", true) }
+        // 注入工具声明（生图）
+        if (req.enableImageTool) {
+            put("tools", ChatTools.openAiTools())
+            put("tool_choice", "auto")
+        }
         putJsonArray("messages") {
             if (req.system.isNotBlank()) {
                 add(buildJsonObject {
@@ -381,6 +456,10 @@ class ChatApi(
         put("max_output_tokens", req.maxTokens)
         put("temperature", req.temperature)
         put("top_p", req.topP)
+        if (req.enableImageTool) {
+            put("tools", ChatTools.openAiTools())
+            put("tool_choice", "auto")
+        }
     }.toString()
 
     private fun anthropicBody(req: ChatRequest): String = buildJsonObject {
@@ -390,6 +469,10 @@ class ChatApi(
         put("temperature", req.temperature)
         put("top_p", req.topP)
         if (req.system.isNotBlank()) put("system", req.system)
+        if (req.enableImageTool) {
+            put("tools", ChatTools.anthropicTools())
+            putJsonObject("tool_choice") { put("type", "auto") }
+        }
         putJsonArray("messages") {
             val turns = req.turns.filter { it.role != "system" }
             val roleOf: (ChatTurn) -> String = { if (it.role == "assistant") "assistant" else "user" }

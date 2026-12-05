@@ -84,7 +84,7 @@ interface MessageDao {
         ImageWorkEntity::class,
         ImageTaskEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -162,6 +162,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v5 → v6：messages 增加 imageWorkId（生图结果关联）与 turnId（同轮标识） */
+        private val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN imageWorkId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN turnId TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -169,8 +177,11 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    // 提供 v1→v2→v3→v4→v5 全链路，Room 会自动串联老库升级，不丢数据
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    // 提供 v1→…→v6 全链路，Room 会自动串联老库升级，不丢数据
+                    .addMigrations(
+                        MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
+                        MIGRATION_4_5, MIGRATION_5_6,
+                    )
                     // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()
                     .build()

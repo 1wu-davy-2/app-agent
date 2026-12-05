@@ -53,4 +53,14 @@ data class MessageEntity(
      * 只存缩略图用于气泡回显，原图不落库，避免几十 MB 的 Base64 撑爆 Room。
      */
     val imageThumbs: String = "",
+    /**
+     * 若这条消息是「AI 生成图片」的结果，指向 image_works 的 id。
+     * 非空时气泡渲染成图片卡片，而不是文字。
+     */
+    val imageWorkId: String = "",
+    /**
+     * 同一轮对话的标识。方案 A 下 AI 的文字消息与图片消息共用一个 turnId，
+     * 渲染时视觉上连在一起，删除/重生成也按 turn 处理。
+     */
+    val turnId: String = "",
 )

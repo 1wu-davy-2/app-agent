@@ -152,6 +152,8 @@ data class ChatRequest(
     val extraHeaders: Map<String, String> = emptyMap(),
     /** 随最后一条 user 消息一起内联发送的图片（Base64，不上传服务器） */
     val images: List<ImagePart> = emptyList(),
+    /** 是否注入生图工具声明；模型不支持 tool calling 或多模态时置 false */
+    val enableImageTool: Boolean = false,
 )
 
 sealed interface StreamEvent {
@@ -160,6 +162,8 @@ sealed interface StreamEvent {
     data class Usage(val promptTokens: Int, val completionTokens: Int) : StreamEvent
     data object Completed : StreamEvent
     data class Failed(val message: String, val retryable: Boolean = true) : StreamEvent
+    /** 模型请求调用工具（本轮流结束时统一发出） */
+    data class ToolCalls(val calls: List<com.mindisle.app.data.remote.ChatTools.ToolCall>) : StreamEvent
 }
 
 // ------------------------------------------------------------------ 生图

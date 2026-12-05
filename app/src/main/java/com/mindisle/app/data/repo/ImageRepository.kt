@@ -4,6 +4,7 @@ import android.content.Context
 import com.mindisle.app.data.db.ImageTaskEntity
 import com.mindisle.app.data.db.ImageWorkEntity
 import com.mindisle.app.data.model.ImageGenRequest
+import com.mindisle.app.data.remote.ChatTools
 import com.mindisle.app.data.remote.ImageApiClient
 import com.mindisle.app.data.secure.SecretBox
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +39,7 @@ class ImageRepository(
 ) {
 
     private val api = ImageApiClient()
+    private val usageApi = com.mindisle.app.data.remote.UsageApiClient()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** 同时最多跑 2 个，够用且不容易被中转限流 */
@@ -215,6 +217,142 @@ class ImageRepository(
     ) {
         val isError: Boolean get() = error.isNotBlank()
     }
+
+    // ---------------------------------------------------------------- 工具调用用
+
+    /**
+     * 同步生成一张图（供聊天里的 AI 工具调用使用）。
+     *
+     * 与 [submit] 的区别：这是**阻塞式**的，生成完直接返回结果，
+     * 因为 tool calling 需要拿到 tool_result 才能让模型继续说话。
+     *
+     * 返回 [ToolGenResult]：包含作品 id、原图路径、以及给 AI 看的压缩图 Base64。
+     */
+    suspend fun generateForTool(
+        prompt: String,
+        size: String = "4096x2304",
+        onProgress: (String) -> Unit = {},
+    ): Result<ToolGenResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val settings = store.snapshot().settings
+            val key = runCatching { secrets.decrypt(settings.imageApiKeyEnc) }.getOrDefault("")
+            if (key.isBlank()) {
+                throw IllegalStateException("生图功能还没配置 API Key，请到「生成」页右上角设置")
+            }
+
+            // 1) 额度预检
+            onProgress("检查额度…")
+            val quota = usageApi.fetch(settings.imageBaseUrl, key).getOrElse { e ->
+                throw IllegalStateException("额度查询失败：${e.message}")
+            }
+            if (!quota.valid) throw IllegalStateException("生图账号状态异常，无法生成")
+            if (quota.remaining < ChatTools.COST_PER_IMAGE_USD) {
+                throw IllegalStateException(
+                    "额度不足：余额 ${"%.2f".format(quota.remaining)} ${quota.unit}，" +
+                        "单次需要 ${"%.2f".format(ChatTools.COST_PER_IMAGE_USD)} ${quota.unit}"
+                )
+            }
+
+            // 2) 生成
+            onProgress("正在生成图片…")
+            val req = ImageGenRequest(
+                prompt = prompt,
+                kind = ImageGenRequest.KIND_IMAGE,
+                size = size,
+            )
+            val result = api.generate(settings.imageBaseUrl, key, req).getOrElse { e ->
+                throw IllegalStateException(e.message ?: "生成失败")
+            }
+
+            // 3) 落盘原图
+            val workId = UUID.randomUUID().toString()
+            val file = saveFile(workId, result.bytes, result.mimeType)
+                ?: throw IllegalStateException("图片保存失败，请检查存储空间")
+
+            val work = ImageWorkEntity(
+                id = workId,
+                prompt = prompt,
+                kind = ImageGenRequest.KIND_IMAGE,
+                filePath = file.absolutePath,
+                width = result.width,
+                height = result.height,
+                sizeBytes = file.length(),
+                requestSize = size,
+                textToImage = true,
+                createdAt = System.currentTimeMillis(),
+            )
+            db.imageWorkDao().upsert(work)
+            pruneOverflow()
+
+            // 4) 产出给 AI 看的压缩图（长边 1024 / WebP，约 100–150KB）
+            onProgress("准备回传给模型…")
+            val compact = compressForModel(file)
+
+            ToolGenResult(
+                workId = workId,
+                filePath = file.absolutePath,
+                width = result.width,
+                height = result.height,
+                compactBase64 = compact?.base64.orEmpty(),
+                compactMime = compact?.mimeType ?: "image/webp",
+            )
+        }
+    }
+
+    data class ToolGenResult(
+        val workId: String,
+        val filePath: String,
+        val width: Int,
+        val height: Int,
+        /** 给模型看的压缩图（Base64，不含 data: 前缀） */
+        val compactBase64: String,
+        val compactMime: String,
+    )
+
+    /**
+     * 把原图压成适合上传给模型的尺寸：长边 1024、WebP q80。
+     * 4K 原图（约 4MB）压完通常只剩 100–150KB，肉眼几乎无差别。
+     */
+    private fun compressForModel(file: File): CompactImage? = runCatching {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0) return@runCatching null
+
+        var sample = 1
+        val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
+        while (longEdge / (sample * 2) >= 1024) sample *= 2
+
+        val opts = android.graphics.BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        }
+        val src = android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+            ?: return@runCatching null
+
+        // 精确缩到长边 1024
+        val le = maxOf(src.width, src.height)
+        val scaled = if (le > 1024) {
+            val r = 1024f / le
+            android.graphics.Bitmap.createScaledBitmap(
+                src,
+                (src.width * r).toInt().coerceAtLeast(1),
+                (src.height * r).toInt().coerceAtLeast(1),
+                true,
+            ).also { if (it !== src) src.recycle() }
+        } else src
+
+        val bos = java.io.ByteArrayOutputStream()
+        val ok = scaled.compress(android.graphics.Bitmap.CompressFormat.WEBP, 80, bos)
+        scaled.recycle()
+        if (!ok) return@runCatching null
+
+        CompactImage(
+            base64 = android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP),
+            mimeType = "image/webp",
+        )
+    }.getOrNull()
+
+    private data class CompactImage(val base64: String, val mimeType: String)
 
     companion object {
         private const val MAX_CONCURRENT = 2

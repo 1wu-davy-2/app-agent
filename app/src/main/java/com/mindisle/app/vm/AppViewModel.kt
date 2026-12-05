@@ -109,9 +109,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 一轮对话完成时调用。
      *
      * 规则：
-     *  - 每天首次触发时随机抽一个 2–30 的阈值，当天累计轮数达到即弹一次
+     *  - 首次安装：完成第一轮对话就弹（让新用户知道可以支持一下）
+     *  - 之后每天首次触发时随机抽一个 2–30 的阈值，当天累计轮数达到即弹一次
      *  - 当天已弹过则不再计数
-     *  - 首次安装当天只初始化阈值、不弹（避免刚装完就被打扰）
      */
     fun onConversationRoundFinished() {
         viewModelScope.launch {
@@ -119,16 +119,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (!s.rewardEnabled) return@launch
             val today = todayKey()
 
-            // 首次安装：只记录日期并抽阈值，当天不弹也不计数
+            // 首次安装后的第一轮对话：直接弹，并初始化当天的状态
             if (s.rewardDateKey == 0) {
                 store.saveSettings(
                     s.copy(
                         rewardDateKey = today,
                         rewardThreshold = (2..30).random(),
-                        rewardRoundCount = 0,
-                        rewardShownToday = true,   // 今天不打扰
+                        rewardRoundCount = 1,
+                        rewardShownToday = true,
                     )
                 )
+                _showReward.value = true
                 return@launch
             }
 

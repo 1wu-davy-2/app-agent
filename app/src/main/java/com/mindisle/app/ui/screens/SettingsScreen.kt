@@ -365,7 +365,7 @@ fun SettingsScreen(
                         SettingRow(
                             title = "支持开发者",
                             subtitle = if (s.rewardShownToday) "今天已提示过，明天再说"
-                            else "每天最多提醒一次，可在此关闭",
+                            else "首次使用会提示一次，之后每天最多一次",
                             icon = Icons.Rounded.Favorite,
                             trailing = {
                                 Switch(
