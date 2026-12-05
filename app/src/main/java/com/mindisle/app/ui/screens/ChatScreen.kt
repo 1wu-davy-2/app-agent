@@ -1651,9 +1651,9 @@ private fun ImageThumb(
             android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
         }.getOrNull()
     }
-    DisposableEffect(bmp) {
-        onDispose { bmp?.takeIf { !it.isRecycled }?.recycle() }
-    }
+    // 不要手动 recycle：BitmapPainter 交给 RenderNode 异步绘制，
+    // 提前回收会在下一帧抛 "trying to use a recycled bitmap" 导致闪退。
+    // Android 8.0+ 的 bitmap 像素内存由 GC 管理，失去引用即回收。
     val painter = bmp?.let { androidx.compose.ui.graphics.painter.BitmapPainter(it.asImageBitmap()) }
     Box(
         Modifier

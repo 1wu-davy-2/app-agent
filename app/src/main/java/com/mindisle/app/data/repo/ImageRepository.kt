@@ -338,12 +338,13 @@ class ImageRepository(
                 (src.width * r).toInt().coerceAtLeast(1),
                 (src.height * r).toInt().coerceAtLeast(1),
                 true,
-            ).also { if (it !== src) src.recycle() }
+            )
         } else src
 
         val bos = java.io.ByteArrayOutputStream()
         val ok = scaled.compress(android.graphics.Bitmap.CompressFormat.WEBP, 80, bos)
-        scaled.recycle()
+        // 压缩完已转成字节数组，bitmap 不再需要；交给 GC 回收即可。
+        // 不手动 recycle：万一这张 bitmap 被别处引用（如 UI 复用），会闪退。
         if (!ok) return@runCatching null
 
         CompactImage(

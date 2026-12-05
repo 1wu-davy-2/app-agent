@@ -412,9 +412,9 @@ class ChatApi(
         put("top_p", req.topP)
         put("max_tokens", req.maxTokens)
         putJsonObject("stream_options") { put("include_usage", true) }
-        // 注入工具声明（生图）
+        // 注入工具声明（生图）：按请求里指定的格式
         if (req.enableImageTool) {
-            put("tools", ChatTools.openAiTools())
+            put("tools", ChatTools.tools(req.toolFormat))
             put("tool_choice", "auto")
         }
         putJsonArray("messages") {
@@ -457,7 +457,7 @@ class ChatApi(
         put("temperature", req.temperature)
         put("top_p", req.topP)
         if (req.enableImageTool) {
-            put("tools", ChatTools.openAiTools())
+            put("tools", ChatTools.tools(req.toolFormat))
             put("tool_choice", "auto")
         }
     }.toString()
@@ -470,7 +470,7 @@ class ChatApi(
         put("top_p", req.topP)
         if (req.system.isNotBlank()) put("system", req.system)
         if (req.enableImageTool) {
-            put("tools", ChatTools.anthropicTools())
+            put("tools", ChatTools.tools(req.toolFormat))
             putJsonObject("tool_choice") { put("type", "auto") }
         }
         putJsonArray("messages") {

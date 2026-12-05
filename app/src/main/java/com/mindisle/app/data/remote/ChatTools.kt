@@ -44,43 +44,94 @@ object ChatTools {
 
     // ---------------------------------------------------------------- 声明
 
-    /** OpenAI / Responses 兼容格式的 tools 数组 */
-    fun openAiTools(): JsonArray = buildJsonArray {
+    /**
+     * 工具声明的三种写法。不同网关/中转对 `tools` 结构的兼容性差异很大：
+     *
+     * - [OPENAI_NESTED]：标准 OpenAI，`{type, function:{name, description, parameters}}`
+     * - [OPENAI_FLAT]：部分网关把 `name` 提到顶层，`{type, name, description, parameters}`
+     * - [ANTHROPIC_FLAT]：Anthropic 原生，`{name, description, input_schema}`
+     *
+     * 实测：DeepSeek 经某些网关会报 `tools.name is invalid or missing`（400002），
+     * 说明它读的是顶层的 name，而不是嵌套的 function.name。
+     * 所以按顺序降级重试，直到有一种被接受。
+     */
+    enum class Format {
+        OPENAI_NESTED,
+        OPENAI_FLAT,
+        ANTHROPIC_FLAT;
+
+        /** 下一个降级候选，没有则返回 null */
+        fun next(): Format? = when (this) {
+            OPENAI_NESTED -> OPENAI_FLAT
+            OPENAI_FLAT -> ANTHROPIC_FLAT
+            ANTHROPIC_FLAT -> null
+        }
+    }
+
+    /** 按指定格式产出 tools 数组 */
+    fun tools(format: Format): JsonArray = when (format) {
+        Format.OPENAI_NESTED -> openAiNested()
+        Format.OPENAI_FLAT -> openAiFlat()
+        Format.ANTHROPIC_FLAT -> anthropicFlat()
+    }
+
+    /** 标准 OpenAI：function 包一层 */
+    private fun openAiNested(): JsonArray = buildJsonArray {
         add(buildJsonObject {
             put("type", "function")
             putJsonObject("function") {
                 put("name", TOOL_GENERATE_IMAGE)
                 put("description", DESCRIPTION)
-                putJsonObject("parameters") {
-                    put("type", "object")
-                    putJsonObject("properties") {
-                        putJsonObject("prompt") {
-                            put("type", "string")
-                            put("description", "完整的中文画面描述：主体、场景、光线、风格、构图")
-                        }
-                    }
-                    putJsonArray("required") { add(kotlinx.serialization.json.JsonPrimitive("prompt")) }
-                }
+                put("parameters", parametersSchema())
             }
         })
     }
 
-    /** Anthropic 原生格式的 tools 数组（input_schema 而不是 parameters） */
-    fun anthropicTools(): JsonArray = buildJsonArray {
+    /** 扁平：name/description/parameters 都在顶层，同时保留 type */
+    private fun openAiFlat(): JsonArray = buildJsonArray {
+        add(buildJsonObject {
+            put("type", "function")
+            put("name", TOOL_GENERATE_IMAGE)
+            put("description", DESCRIPTION)
+            put("parameters", parametersSchema())
+        })
+    }
+
+    /** Anthropic 原生：input_schema 而不是 parameters */
+    private fun anthropicFlat(): JsonArray = buildJsonArray {
         add(buildJsonObject {
             put("name", TOOL_GENERATE_IMAGE)
             put("description", DESCRIPTION)
-            putJsonObject("input_schema") {
-                put("type", "object")
-                putJsonObject("properties") {
-                    putJsonObject("prompt") {
-                        put("type", "string")
-                        put("description", "完整的中文画面描述：主体、场景、光线、风格、构图")
-                    }
-                }
-                putJsonArray("required") { add(kotlinx.serialization.json.JsonPrimitive("prompt")) }
-            }
+            put("input_schema", parametersSchema())
         })
+    }
+
+    /** 参数 schema，三种格式共用 */
+    private fun parametersSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {
+            putJsonObject("prompt") {
+                put("type", "string")
+                put("description", "完整的中文画面描述：主体、场景、光线、风格、构图")
+            }
+        }
+        putJsonArray("required") { add(kotlinx.serialization.json.JsonPrimitive("prompt")) }
+    }
+
+    /** 兼容旧调用点：默认用标准嵌套格式 */
+    fun openAiTools(): JsonArray = openAiNested()
+
+    /** 兼容旧调用点：Anthropic 原生格式 */
+    fun anthropicTools(): JsonArray = anthropicFlat()
+
+    /** 判断一条错误是否属于「tools 格式不被接受」，可用于触发降级重试 */
+    fun isToolFormatError(message: String): Boolean {
+        val m = message.lowercase()
+        val mentionsTools = "tools" in m || "tool" in m
+        val mentionsName = "name" in m
+        val formatHint = "invalid" in m || "missing" in m || "invalid_request" in m ||
+            "deserialize" in m || "400002" in m || "schema" in m
+        return mentionsTools && mentionsName && formatHint
     }
 
     // ---------------------------------------------------------------- 解析

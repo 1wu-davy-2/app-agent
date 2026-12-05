@@ -31,6 +31,14 @@ import java.io.File
  *
  * 不引入 coil / glide：只用 BitmapFactory 的 inSampleSize，
  * 按「显示宽度 × 2（高密度屏）」算采样率，避免 4K 原图整块进内存。
+ *
+ * ## 为什么不手动 recycle
+ *
+ * Compose 的 [BitmapPainter] 把 bitmap 交给 RenderNode 做异步绘制，
+ * 手动 `recycle()` 会在下一帧绘制时抛
+ * `Canvas: trying to use a recycled bitmap` 而闪退。
+ * Android 8.0（本项目 minSdk 26）起 bitmap 像素内存已由 GC 管理，
+ * 只要不再持有引用就会被回收，**不需要也不应该手动 recycle**。
  */
 @Composable
 fun LocalImageBox(
@@ -47,6 +55,8 @@ fun LocalImageBox(
                 // 先读边界，算采样率
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(filePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+
                 val target = 720
                 var sample = 1
                 val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
@@ -59,10 +69,6 @@ fun LocalImageBox(
                 BitmapFactory.decodeFile(filePath, opts)
             }.getOrNull()
         }
-    }
-
-    DisposableEffect(bmp) {
-        onDispose { bmp?.takeIf { !it.isRecycled }?.recycle() }
     }
 
     val painter = bmp?.let { BitmapPainter(it.asImageBitmap()) }

@@ -215,38 +215,89 @@ class ChatViewModel(
             // 本轮累积到的工具调用
             var pendingTools: List<com.mindisle.app.data.remote.ChatTools.ToolCall> = emptyList()
 
-            repo.stream(req).collect { ev ->
-                when (ev) {
-                    is StreamEvent.Delta -> {
-                        sb.append(ev.text)
-                        // 节流：每 40ms 刷新一次 UI，避免逐字重组造成掉帧
-                        val t = System.currentTimeMillis()
-                        if (t - lastFlush > 40) {
-                            lastFlush = t
-                            updateLocal(
-                                placeholder.copy(
-                                    content = sb.toString(),
-                                    reasoning = rb.toString(),
+            // ------------------------------------------------ 工具格式降级重试
+            // 不同网关对 tools 结构兼容性不同（DeepSeek 经网关会报 tools.name missing），
+            // 依次尝试三种格式，哪种不报「tools 格式错误」就用哪种。
+            var format = req.toolFormat
+            var attempt = req
+            while (true) {
+                sb.clear(); rb.clear()
+                pendingTools = emptyList()
+                failed = false
+                failMsg = ""
+                promptTok = 0; compTok = 0
+
+                var toolFormatRejected = false
+                repo.stream(attempt).collect { ev ->
+                    when (ev) {
+                        is StreamEvent.Delta -> {
+                            sb.append(ev.text)
+                            val t = System.currentTimeMillis()
+                            if (t - lastFlush > 40) {
+                                lastFlush = t
+                                updateLocal(
+                                    placeholder.copy(
+                                        content = sb.toString(),
+                                        reasoning = rb.toString(),
+                                    )
                                 )
-                            )
+                            }
                         }
-                    }
-                    is StreamEvent.Reasoning -> {
-                        rb.append(ev.text)
-                    }
-                    is StreamEvent.Usage -> {
-                        promptTok = ev.promptTokens
-                        compTok = ev.completionTokens
-                    }
-                    is StreamEvent.Completed -> Unit
-                    is StreamEvent.Failed -> {
-                        failed = true
-                        failMsg = ev.message
-                    }
-                    is StreamEvent.ToolCalls -> {
-                        pendingTools = ev.calls
+                        is StreamEvent.Reasoning -> rb.append(ev.text)
+                        is StreamEvent.Usage -> {
+                            promptTok = ev.promptTokens
+                            compTok = ev.completionTokens
+                        }
+                        is StreamEvent.Completed -> Unit
+                        is StreamEvent.Failed -> {
+                            failed = true
+                            failMsg = ev.message
+                            // 判断是不是 tools 格式被拒
+                            if (attempt.enableImageTool &&
+                                com.mindisle.app.data.remote.ChatTools.isToolFormatError(ev.message)
+                            ) {
+                                toolFormatRejected = true
+                            }
+                        }
+                        is StreamEvent.ToolCalls -> pendingTools = ev.calls
                     }
                 }
+
+                val next = if (toolFormatRejected) format.next() else null
+                if (next != null) {
+                    // 降级重试：换一种 tools 写法
+                    format = next
+                    attempt = attempt.copy(toolFormat = next)
+                    updateLocal(placeholder.copy(content = "", reasoning = ""))
+                    continue
+                }
+
+                // 不是格式问题，或者已经没有更多格式可试：如果确实因为 tools 被拒，
+                // 最后兜底去掉工具重试一次，保证对话本身能正常进行
+                if (toolFormatRejected && failed) {
+                    format = format
+                    attempt = attempt.copy(enableImageTool = false)
+                    sb.clear(); rb.clear(); failed = false; failMsg = ""
+                    repo.stream(attempt).collect { ev ->
+                        when (ev) {
+                            is StreamEvent.Delta -> sb.append(ev.text)
+                            is StreamEvent.Reasoning -> rb.append(ev.text)
+                            is StreamEvent.Usage -> {
+                                promptTok = ev.promptTokens
+                                compTok = ev.completionTokens
+                            }
+                            is StreamEvent.Completed -> Unit
+                            is StreamEvent.Failed -> { failed = true; failMsg = ev.message }
+                            is StreamEvent.ToolCalls -> Unit
+                        }
+                    }
+                    updateLocal(placeholder.copy(content = sb.toString(), reasoning = rb.toString()))
+                }
+                break
+            }
+
+            if (sb.isNotEmpty() || rb.isNotEmpty()) {
+                updateLocal(placeholder.copy(content = sb.toString(), reasoning = rb.toString()))
             }
 
             // ---------------------------------------------------- 工具执行

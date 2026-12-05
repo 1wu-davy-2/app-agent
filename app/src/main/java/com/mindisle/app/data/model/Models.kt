@@ -154,6 +154,9 @@ data class ChatRequest(
     val images: List<ImagePart> = emptyList(),
     /** 是否注入生图工具声明；模型不支持 tool calling 或多模态时置 false */
     val enableImageTool: Boolean = false,
+    /** 工具声明的格式，网关不认时降级重试 */
+    val toolFormat: com.mindisle.app.data.remote.ChatTools.Format =
+        com.mindisle.app.data.remote.ChatTools.Format.OPENAI_NESTED,
 )
 
 sealed interface StreamEvent {
