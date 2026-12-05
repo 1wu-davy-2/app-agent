@@ -18,23 +18,31 @@ import kotlin.math.roundToInt
 /**
  * 把相册 / 文件里的图片压成可内联发送的 Base64（不含 data: 前缀）。
  *
- * 策略：先整体读成 ByteArray（decodeStream 只能顺序读一次，缓存后才能反复采样解码）
- * → BitmapFactory.Options.inSampleSize 采样解码，避免原图直接进内存导致 OOM
- * → 长边限制 1280px → JPEG 质量 80 → 若仍超过 1.5MB 继续降质 / 降尺寸。
- * 全过程在 Dispatchers.IO，任何异常都转成带可读消息的 Result.failure。
+ * 编码格式用 **WebP**（就是网页普遍用的那种），比 JPEG 同画质小 25-35%，
+ * 手机上 4-5MB 的原图通常能压到 200-500KB，肉眼几乎看不出差别。
+ *
+ * 策略：
+ * 1. 先整体读成 ByteArray（decodeStream 只能顺序读一次，缓存后才能反复采样解码）
+ * 2. inSampleSize 采样解码，避免原图直接进内存 OOM
+ * 3. 长边限制 1600px（WebP 更省空间，可以比 JPEG 保留更多细节）
+ * 4. WebP 质量 90 编码；若体积仍超预算，逐级降质到 60，再逐级缩尺寸
+ * 5. 同时产出一张长边 1080px / q80 的预览图，存库用于气泡回显与点击查看
+ *
+ * 若某次 WebP 编码反而比同画质 JPEG 更大（极少见，通常是本身已高度压缩的图），
+ * 自动回退用 JPEG，保证不会因为换格式把体积搞大。
  */
 object ImageCompressor {
 
-    private const val MAX_EDGE = 1280              // 长边上限（px）
-    private const val MIN_EDGE = 320               // 继续降尺寸时的下限
-    private const val MAX_BYTES = 1_500_000        // 1.5MB
-    private const val START_QUALITY = 80
-    private const val MIN_QUALITY = 40
-    private const val MAX_ROUNDS = 10              // 兜底，避免极端图片死循环
+    private const val MAX_EDGE = 1600              // 发给 AI 的图：长边上限
+    private const val MIN_EDGE = 480               // 继续降尺寸时的下限
+    private const val MAX_BYTES = 1_500_000        // 单张上限 1.5MB
+    private const val START_QUALITY = 90
+    private const val MIN_QUALITY = 60
+    private const val MAX_ROUNDS = 8               // 兜底，避免极端图片死循环
 
-    /** 回显缩略图：长边 240px / q70，单张约 10-20KB，存库无压力 */
-    private const val THUMB_EDGE = 240
-    private const val THUMB_QUALITY = 70
+    /** 预览图：长边 1080px / q80，单张约 80-150KB，存库无压力，点开看也清晰 */
+    private const val PREVIEW_EDGE = 1080
+    private const val PREVIEW_QUALITY = 80
 
     suspend fun compress(
         context: Context,
@@ -42,7 +50,7 @@ object ImageCompressor {
     ): Result<ImagePart> = withContext(Dispatchers.IO) {
         // 当前持有的 bitmap，统一在 finally 里回收，避免中途缩放产生多份大图常驻内存
         var current: Bitmap? = null
-        var thumbBmp: Bitmap? = null
+        var previewBmp: Bitmap? = null
         try {
             // 1) 一次性读成字节数组
             val raw = readAll(context, uri)
@@ -54,44 +62,61 @@ object ImageCompressor {
                 if (scaled !== decoded) decoded.recycle()
             }
 
-            // 3) 先做一张小缩略图（在降质降尺寸之前，画质最好）
-            thumbBmp = scaleDown(current!!, THUMB_EDGE)
-            val thumbB64 = Base64.encodeToString(
-                encodeJpeg(thumbBmp, THUMB_QUALITY),
+            // 3) 先做预览图（在降质降尺寸之前，画质最好）
+            previewBmp = scaleDown(current!!, PREVIEW_EDGE)
+            val previewB64 = Base64.encodeToString(
+                encodeWebp(previewBmp, PREVIEW_QUALITY),
                 Base64.NO_WRAP,
             )
-            if (thumbBmp !== current) thumbBmp.recycle()
-            thumbBmp = null
+            if (previewBmp !== current) previewBmp.recycle()
+            previewBmp = null
 
-            // 4) JPEG 压缩：先降质，质量到底后再逐步缩小尺寸，直到落在 1.5MB 内
+            // 4) 主图编码：先降质，质量到底后再逐步缩小尺寸，直到落在 1.5MB 内
             var quality = START_QUALITY
-            var jpeg = encodeJpeg(current!!, quality)
+            var encoded = encodeBest(current!!, quality)
             var rounds = 0
-            while (jpeg.size > MAX_BYTES && rounds++ < MAX_ROUNDS) {
+            while (encoded.bytes.size > MAX_BYTES && rounds++ < MAX_ROUNDS) {
                 if (quality > MIN_QUALITY) {
-                    quality = (quality - 15).coerceAtLeast(MIN_QUALITY)
+                    quality = (quality - 10).coerceAtLeast(MIN_QUALITY)
                 } else {
                     val bmp = current!!
-                    val w = (bmp.width * 0.8f).roundToInt().coerceAtLeast(MIN_EDGE)
-                    val h = (bmp.height * 0.8f).roundToInt().coerceAtLeast(MIN_EDGE)
+                    val w = (bmp.width * 0.82f).roundToInt().coerceAtLeast(MIN_EDGE)
+                    val h = (bmp.height * 0.82f).roundToInt().coerceAtLeast(MIN_EDGE)
                     if (w == bmp.width && h == bmp.height) break
                     val smaller = Bitmap.createScaledBitmap(bmp, w, h, true)
                     bmp.recycle()
                     current = smaller
                 }
-                jpeg = encodeJpeg(current!!, quality)
+                encoded = encodeBest(current!!, quality)
             }
 
             // 5) Base64 内联，NO_WRAP 不插入换行
-            val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-            Result.success(ImagePart("image/jpeg", b64, thumbB64))
+            val b64 = Base64.encodeToString(encoded.bytes, Base64.NO_WRAP)
+            Result.success(ImagePart(encoded.mime, b64, previewB64))
         } catch (t: Throwable) {
             // 协程取消要正常向上传递，不要吞成一次「压缩失败」
             if (t is CancellationException) throw t
             Result.failure<ImagePart>(IllegalStateException(friendlyMessage(t), t))
         } finally {
-            thumbBmp?.takeIf { !it.isRecycled }?.recycle()
+            previewBmp?.takeIf { !it.isRecycled }?.recycle()
             current?.takeIf { !it.isRecycled }?.recycle()
+        }
+    }
+
+    private data class Encoded(val bytes: ByteArray, val mime: String)
+
+    /**
+     * WebP 与 JPEG 各编一次，取体积更小的那个。
+     * WebP 对照片通常省 25-35%，但对本身已是高压缩比的图偶尔会更大，
+     * 这种时候回退 JPEG 才不会「越压越大」。
+     */
+    private fun encodeBest(bitmap: Bitmap, quality: Int): Encoded {
+        val webp = encodeWebp(bitmap, quality)
+        val jpeg = encodeJpeg(bitmap, quality)
+        return if (webp.size <= jpeg.size) {
+            Encoded(webp, "image/webp")
+        } else {
+            Encoded(jpeg, "image/jpeg")
         }
     }
 
@@ -154,6 +179,20 @@ object ImageCompressor {
             throw IllegalStateException("图片压缩失败，请换一张图片试试")
         }
         return bos.toByteArray()
+    }
+
+    /**
+     * WebP 编码。
+     * minSdk 26 起系统原生支持 WebP 编码（Android 4.2+ 就有），这里直接调用；
+     * 万一某些机型 ROM 不支持返回空数组，回退到 JPEG 保证不会失败。
+     */
+    private fun encodeWebp(bitmap: Bitmap, quality: Int): ByteArray {
+        val bos = ByteArrayOutputStream()
+        val ok = runCatching {
+            bitmap.compress(Bitmap.CompressFormat.WEBP, quality, bos)
+        }.getOrDefault(false)
+        val bytes = bos.toByteArray()
+        return if (ok && bytes.isNotEmpty()) bytes else encodeJpeg(bitmap, quality)
     }
 
     /** 把底层异常统一翻译成用户能看懂的消息 */

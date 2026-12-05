@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -109,6 +110,69 @@ fun ProvidersScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(11.dp),
             ) {
+                // 顶部「当前默认模型」卡片：一眼看到现在用的是谁，点一下就能换
+                item {
+                    val dp = root.providers.firstOrNull { it.id == defaultProviderId }
+                    val dm = dp?.models?.firstOrNull { it.id == defaultModelId }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
+                            .clickable {
+                                // 已设默认就换模型，没设就选第一个有模型的服务商
+                                defaultPickerProviderId = dp?.id
+                                    ?: root.providers.firstOrNull { it.models.isNotEmpty() }?.id
+                            }
+                            .padding(14.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "当前默认模型",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                if (dm != null) "更换" else "去设置",
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Icon(
+                                Icons.Rounded.ChevronRight, null,
+                                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        if (dp != null && dm != null) {
+                            Text(
+                                dm.label,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "${dp.name} · " + com.mindisle.app.util.Tokens.windowLabel(dm.contextWindow),
+                                fontSize = 10.5.sp,
+                                color = ext.muted,
+                            )
+                        } else {
+                            Text(
+                                "还没设置，新建对话时每次都要手动选模型",
+                                fontSize = 12.sp,
+                                color = ext.muted,
+                                lineHeight = 17.sp,
+                            )
+                        }
+                    }
+                }
+
                 items(root.providers, key = { it.id }) { p ->
                     val isDefaultProvider = p.id == defaultProviderId
                     SurfaceCard(onClick = { onEdit(p.id) }) {

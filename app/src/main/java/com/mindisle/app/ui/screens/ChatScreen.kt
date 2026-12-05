@@ -46,6 +46,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
@@ -161,6 +162,8 @@ fun ChatScreen(
     var showImportSheet by remember { mutableStateOf(false) }
     var openMenuId by remember { mutableStateOf<String?>(null) }
     var showQuestionNav by remember { mutableStateOf(false) }
+    // 输入框里待发送文档的预览
+    var previewPendingDoc by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -627,7 +630,7 @@ fun ChatScreen(
                                 RoundedCornerShape(8.dp),
                             )
                             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
-                            .clickable(enabled = !sendingDoc) { pendingDoc = null }
+                            .clickable(enabled = !sendingDoc) { previewPendingDoc = true }
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -644,8 +647,19 @@ fun ChatScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Spacer(Modifier.width(5.dp))
-                            Text("×", fontSize = 13.sp, color = ext.muted)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "查看",
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "×",
+                                fontSize = 13.sp,
+                                color = ext.muted,
+                                modifier = Modifier.clickable(enabled = !sendingDoc) { pendingDoc = null },
+                            )
                         }
                     }
                     Spacer(Modifier.width(7.dp))
@@ -810,6 +824,17 @@ fun ChatScreen(
         }
     }
 
+    // ---------------------------------------------------------- 待发送文档预览
+    if (previewPendingDoc) {
+        pendingDoc?.let { doc ->
+            com.mindisle.app.ui.components.DocumentPreviewDialog(
+                fileName = doc.first.substringBefore(" · "),
+                content = doc.second,
+                onDismiss = { previewPendingDoc = false },
+            )
+        }
+    }
+
     // ---------------------------------------------------------- 标题菜单
     DropdownMenu(
         expanded = showTitleMenu,
@@ -961,6 +986,9 @@ private fun MessageBubble(
     val compactDoc = isDocMessage || m.content.length > 2000
     var showReasoning by remember { mutableStateOf(false) }
     var actionsExpanded by remember { mutableStateOf(false) }
+    // 点击预览：文档全屏阅读 / 图片全屏放大
+    var previewDoc by remember { mutableStateOf(false) }
+    var previewImage by remember { mutableStateOf<String?>(null) }
     // 只有 AI 回复且拿到了用量/耗时才显示底部信息，用户消息保持干净
     val hasMetrics = !isUser && !isStreaming &&
         (m.completionTokens > 0 || m.promptTokens > 0 || m.durationMs > 0)
@@ -1044,7 +1072,7 @@ private fun MessageBubble(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     thumbs.take(4).forEach { b64 ->
-                        ImageThumb(b64)
+                        ImageThumb(b64, onClick = { previewImage = b64 })
                     }
                 }
             }
@@ -1088,6 +1116,7 @@ private fun MessageBubble(
                         .widthIn(max = 260.dp)
                         .clip(RoundedCornerShape(9.dp))
                         .background(fg.copy(alpha = 0.10f))
+                        .clickable { previewDoc = true }
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1108,12 +1137,26 @@ private fun MessageBubble(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            "$docFmt · ${formatCharCount(m.content.length)} · 已加入对话",
+                            "$docFmt · ${formatCharCount(m.content.length)} · 点击查看",
                             fontSize = 10.sp,
                             color = fg.copy(alpha = 0.65f),
                             maxLines = 1,
                         )
                     }
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        Icons.Rounded.ChevronRight, null,
+                        tint = fg.copy(alpha = 0.45f),
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+                // 全屏文档预览
+                if (previewDoc) {
+                    com.mindisle.app.ui.components.DocumentPreviewDialog(
+                        fileName = docName,
+                        content = m.content,
+                        onDismiss = { previewDoc = false },
+                    )
                 }
             } else if (compactDoc) {
                 // 非文档的超长消息（如粘贴了很长的文本）：保留预览卡片，避免 Compose 排版几十万字符
@@ -1231,6 +1274,14 @@ private fun MessageBubble(
             }
         }
 
+        // 图片全屏预览（点缩略图触发）
+        previewImage?.let { b64 ->
+            com.mindisle.app.ui.components.ImagePreviewDialog(
+                base64 = b64,
+                onDismiss = { previewImage = null },
+            )
+        }
+
         DropdownMenu(
             expanded = menuExpanded,
             onDismissRequest = { onMenuChange(false) },
@@ -1320,9 +1371,14 @@ private fun formatCharCount(n: Int): String = if (n >= 1000) {
  * 消息气泡里的图片缩略图。
  * 用原生 BitmapFactory 解码 Base64（不引入图片库），解码结果 remember 缓存，
  * 尺寸固定 68dp 方形、圆角裁切，多张并排不撑破气泡。
+ * 传了 [onClick] 就可以点开全屏放大。
  */
 @Composable
-private fun ImageThumb(base64: String, size: Int = 68) {
+private fun ImageThumb(
+    base64: String,
+    size: Int = 68,
+    onClick: (() -> Unit)? = null,
+) {
     val bmp = remember(base64) {
         runCatching {
             val bytes = android.util.Base64.decode(base64, android.util.Base64.NO_WRAP)
@@ -1337,7 +1393,10 @@ private fun ImageThumb(base64: String, size: Int = 68) {
         Modifier
             .size(size.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(Color.Black.copy(alpha = 0.06f)),
+            .background(Color.Black.copy(alpha = 0.06f))
+            .then(
+                if (onClick != null) Modifier.clickable { onClick() } else Modifier
+            ),
         contentAlignment = Alignment.Center,
     ) {
         if (painter != null) {

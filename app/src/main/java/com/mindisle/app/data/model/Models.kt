@@ -102,8 +102,8 @@ data class ChatTurn(val role: String, val content: String)
 
 /**
  * 一张待发送的图片：base64 不含 data: 前缀。
- * [thumbBase64] 是同一张图的小缩略图，仅用于消息气泡回显——
- * 不把原图存库，避免几十 MB 的 Base64 撑爆 Room。
+ * [thumbBase64] 是同一张图的预览副本（长边 1080px / WebP q80），
+ * 仅用于气泡回显与点击放大查看——不把原图存库，避免几十 MB 的 Base64 撑爆 Room。
  */
 data class ImagePart(
     val mimeType: String,
