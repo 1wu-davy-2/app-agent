@@ -27,10 +27,12 @@ import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -69,6 +71,7 @@ fun SettingsScreen(
 ) {
     val ext = LocalExtendedColors.current
     val root by vm.root.collectAsStateWithLifecycle()
+    val checkingUpdate by vm.checkingUpdate.collectAsStateWithLifecycle()
     val s = root.settings
     var showVoicePicker by remember { mutableStateOf(false) }
     val previewingVoiceId by vm.previewingVoiceId.collectAsStateWithLifecycle()
@@ -387,6 +390,22 @@ fun SettingsScreen(
                                     colors = switchColors(),
                                 )
                             },
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "检查更新",
+                            subtitle = if (checkingUpdate) "正在检查…"
+                            else "心屿 ${BuildConfig.VERSION_NAME}" +
+                                if (BuildConfig.BUILD_NUMBER > 0) " · build ${BuildConfig.BUILD_NUMBER}" else "",
+                            icon = Icons.Rounded.SystemUpdate,
+                            onClick = { vm.checkUpdate(silent = false) },
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "重看新手引导",
+                            subtitle = "再走一遍配置模型、角色、对话、生图",
+                            icon = Icons.Rounded.HelpOutline,
+                            onClick = { vm.replayOnboarding() },
                         )
                         HairlineDivider(indent = 61)
                         SettingRow(

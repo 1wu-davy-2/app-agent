@@ -146,6 +146,14 @@ data class AppSettings(
      * 传完置 true；中途被杀则保持 false，下次启动接着补（靠 HEAD 判断已传过的会话）。
      */
     val backupBackfillDone: Boolean = false,
+
+    /**
+     * 新人引导是否已看完。
+     *
+     * false 时启动会展示引导；用户看完或主动跳过都置 true，
+     * 之后不再自动弹出（设置页仍可重新播放）。
+     */
+    val onboardingDone: Boolean = false,
 )
 
 @Serializable

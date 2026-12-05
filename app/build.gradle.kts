@@ -17,6 +17,12 @@ android {
         versionCode = 11
         versionName = "1.1.1"
         vectorDrawables { useSupportLibrary = true }
+
+        // 构建号：CI 打 tag 用 v{versionName}-build.{run_number}，
+        // App 内检查更新时需要拿它和 release 比对，所以注入到 BuildConfig。
+        // 本地构建没有这个环境变量，默认 0（表示「开发版」，不参与比较）。
+        val ciBuild = (System.getenv("MINDISLE_BUILD") ?: "0").toIntOrNull() ?: 0
+        buildConfigField("int", "BUILD_NUMBER", ciBuild.toString())
     }
 
     buildTypes {

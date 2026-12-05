@@ -1,6 +1,7 @@
 package com.mindisle.app.vm
 
 import android.app.Application
+import com.mindisle.app.BuildConfig
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mindisle.app.audio.SpeechConfig
@@ -124,6 +125,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         // 启动后自动巡检一次，之后每小时一次
         healthMonitor.start()
+        // 静默检查更新：只在新版存在时弹窗，失败不打扰
+        checkUpdate(silent = true)
+        // 没看过引导就展示一次
+        maybeShowOnboarding()
     }
 
     // ---------------------------------------------------------------- 模型健康
@@ -148,6 +153,82 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 查询某模型的健康状态 */
     fun healthOf(providerId: String, modelId: String) = healthStore.get(providerId, modelId)
+
+    // ---------------------------------------------------------------- 版本更新
+
+    private val updateChecker = com.mindisle.app.data.update.UpdateChecker()
+
+    /** 发现的新版本；null 表示没有更新或还没查过 */
+    private val _updateAvailable =
+        MutableStateFlow<com.mindisle.app.data.update.UpdateChecker.Release?>(null)
+    val updateAvailable: StateFlow<com.mindisle.app.data.update.UpdateChecker.Release?> =
+        _updateAvailable.asStateFlow()
+
+    private val _checkingUpdate = MutableStateFlow(false)
+    val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
+
+    /**
+     * 检查更新。
+     *
+     * @param silent true 表示启动时自动检查——失败不提示、没有新版也不提示，
+     *   只在真的发现新版时弹窗。手动点「检查更新」传 false，会给反馈。
+     */
+    fun checkUpdate(silent: Boolean = true) {
+        if (_checkingUpdate.value) return
+        viewModelScope.launch {
+            _checkingUpdate.value = true
+            try {
+                val latest = updateChecker.latest(com.mindisle.app.data.update.UpdateChecker.REPO)
+                if (latest == null) {
+                    if (!silent) showToast("检查失败，请稍后重试")
+                    return@launch
+                }
+                val newer = com.mindisle.app.data.update.UpdateChecker.isNewer(
+                    latest = latest,
+                    curVersion = BuildConfig.VERSION_NAME,
+                    curBuild = BuildConfig.BUILD_NUMBER,
+                )
+                if (newer) {
+                    _updateAvailable.value = latest
+                } else if (!silent) {
+                    showToast("已是最新版本 ${BuildConfig.VERSION_NAME}")
+                }
+            } finally {
+                _checkingUpdate.value = false
+            }
+        }
+    }
+
+    fun dismissUpdate() { _updateAvailable.value = null }
+
+    // ---------------------------------------------------------------- 新人引导
+
+    /** 引导是否展示中 */
+    private val _showOnboarding = MutableStateFlow(false)
+    val showOnboarding: StateFlow<Boolean> = _showOnboarding.asStateFlow()
+
+    /** 启动时判断要不要展示引导：没看完过就展示 */
+    fun maybeShowOnboarding() {
+        viewModelScope.launch {
+            if (!store.snapshot().settings.onboardingDone) {
+                _showOnboarding.value = true
+            }
+        }
+    }
+
+    /** 结束引导（看完或跳过都算），之后不再自动弹出 */
+    fun finishOnboarding() {
+        _showOnboarding.value = false
+        viewModelScope.launch {
+            val cur = store.snapshot().settings
+            if (!cur.onboardingDone) {
+                store.saveSettings(cur.copy(onboardingDone = true))
+            }
+        }
+    }
+
+    /** 从设置页手动重看引导 */
+    fun replayOnboarding() { _showOnboarding.value = true }
 
     fun showToast(msg: String) { _toast.value = msg }
     fun clearToast() { _toast.value = null }
@@ -244,6 +325,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * 开关备份，并在设置**落盘之后**触发同步。
+     *
+     * 不能写成 `updateSettings{...}; backup.syncNow()`：
+     * updateSettings 是异步的，syncNow 会读到还没更新的 backupEnabled=false，
+     * 结果就是「开关打开了但历史数据没开始补传」，而且不会报错。
+     */
+    fun setBackupEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            val cur = store.snapshot().settings
+            store.saveSettings(cur.copy(backupEnabled = enabled))
+            if (enabled) backup.syncNow()
+        }
+    }
+
+    /**
      * 保存备份配置。
      *
      * Secret 只在用户真的填了新值时才覆盖——界面上留空表示「不修改」，
@@ -268,8 +364,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     backupSkEnc = enc,
                     // 配置改了就清掉上次的测试结果，避免显示过期的「连接成功」
                     backupLastCheckError = "",
+                    // 换了桶/端点，之前的回填标记作废，需要重新扫一遍
+                    backupBackfillDone = false,
                 )
             )
+            // 设置已落盘后再触发，否则回填读到的还是旧配置
             backup.syncNow()
         }
     }

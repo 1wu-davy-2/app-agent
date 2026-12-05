@@ -41,6 +41,9 @@ jobs:
       - name: Build debug APK
         run: |
           chmod +x ./gradlew
+          # 把 run_number 注入 BuildConfig.BUILD_NUMBER，
+          # App 内检查更新时用它和 release tag 里的 build.N 比较
+          export MINDISLE_BUILD=${{ github.run_number }}
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Prepare artifact

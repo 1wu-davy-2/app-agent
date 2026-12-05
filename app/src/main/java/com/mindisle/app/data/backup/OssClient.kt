@@ -198,7 +198,6 @@ class OssClient(
         if (!info.exists || info.size == 0L) return Result.Ok("")
 
         val start = (info.size - bytes).coerceAtLeast(0)
-        val subresource = ""
         val signed = OssSigner.sign(
             method = "GET",
             bucket = config.bucket,

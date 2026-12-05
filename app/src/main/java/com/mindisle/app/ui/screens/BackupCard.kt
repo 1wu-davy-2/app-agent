@@ -81,8 +81,11 @@ fun BackupCard(vm: AppViewModel) {
                         append("未配置桶名，点此填写")
                     } else {
                         append(s.backupBucket)
-                        if (status.pendingCount > 0) append(" · ${status.pendingCount} 条待传")
-                        else append(" · 已同步")
+                        when {
+                            status.backfilling -> append(" · 正在补传历史…")
+                            status.pendingCount > 0 -> append(" · ${status.pendingCount} 条待传")
+                            else -> append(" · 已同步")
+                        }
                     }
                 },
                 icon = Icons.Rounded.CloudUpload,
@@ -93,10 +96,7 @@ fun BackupCard(vm: AppViewModel) {
                         Spacer(Modifier.width(10.dp))
                         Switch(
                             checked = s.backupEnabled,
-                            onCheckedChange = { v ->
-                                vm.updateSettings { it.copy(backupEnabled = v) }
-                                if (v) vm.backup.syncNow()
-                            },
+                            onCheckedChange = { v -> vm.setBackupEnabled(v) },
                             colors = androidx.compose.material3.SwitchDefaults.colors(
                                 checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                                 checkedTrackColor = MaterialTheme.colorScheme.primary,
@@ -171,6 +171,24 @@ fun BackupCard(vm: AppViewModel) {
                         },
                     )
                 }
+
+                HairlineDivider(indent = 61)
+                SettingRow(
+                    title = "重新全量备份",
+                    subtitle = "把本地所有历史会话重新扫一遍补传。已备份的会自动跳过，不会产生重复内容",
+                    onClick = {
+                        // 重置标记与触发都交给 restartBackfill，避免两处异步写竞争
+                        vm.backup.restartBackfill()
+                        vm.showToast("已开始扫描历史会话")
+                    },
+                    trailing = {
+                        Text(
+                            "重扫",
+                            fontSize = 12.5.sp,
+                            color = ext.muted,
+                        )
+                    },
+                )
             }
         }
     }

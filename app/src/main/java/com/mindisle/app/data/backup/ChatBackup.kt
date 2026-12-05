@@ -17,8 +17,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.util.UUID
 
@@ -70,6 +68,9 @@ class ChatBackup(
      */
     private val backfillGate = Mutex()
 
+    /** 回填是否正在跑（防重入，避免 start/syncNow 并发触发两次全量扫描） */
+    private val backfillRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private val _status = MutableStateFlow(BackupStatus())
     /** 设置页那个小圆点读这个 */
     val status: StateFlow<BackupStatus> = _status.asStateFlow()
@@ -85,11 +86,12 @@ class ChatBackup(
         scope.launch { textLoop() }
         scope.launch { blobLoop() }
         scope.launch { refreshStatus() }
+        // 先回填历史，再补传增量。顺序反了虽然后面有闸门兜着，
+        // 但先回填能让对象里的内容天然按时间有序，读起来更自然。
+        safeLaunch { backfillIfNeeded() }
         // 补传：上次进程被杀时留下的记录
         textSignal.trySend(Unit)
         blobSignal.trySend(Unit)
-        // 历史回填：老用户升级后把已有会话整体补传一遍
-        safeLaunch { backfillIfNeeded() }
     }
 
     // ---------------------------------------------------------------- 对外入口
@@ -537,6 +539,7 @@ class ChatBackup(
             pendingCount = pending,
             hasAbandoned = abandoned > 0,
             lastError = s?.backupLastCheckError.orEmpty(),
+            backfilling = backfillRunning.get() || (enabled && s?.backupBackfillDone == false),
         )
     }
 
@@ -595,6 +598,16 @@ class ChatBackup(
      * 回填再用 position=0 追加就会 409。
      */
     private suspend fun backfillIfNeeded() {
+        // 防重入：start() 与 syncNow() 可能同时触发，两个协程都进闸门会重复回填
+        if (!backfillRunning.compareAndSet(false, true)) return
+        try {
+            doBackfill()
+        } finally {
+            backfillRunning.set(false)
+        }
+    }
+
+    private suspend fun doBackfill() {
         val s = runCatching { store.snapshot().settings }.getOrNull() ?: return
         if (!s.backupEnabled) return
         if (s.backupBackfillDone) return
@@ -616,9 +629,14 @@ class ChatBackup(
             }
 
             var allOk = true
+            var index = 0
             for (conv in convs) {
                 val ok = backfillOne(client, cfg, device, conv.id)
                 if (!ok) allOk = false
+                index++
+                // 每 10 个会话让出一次：老用户可能有上百个会话，
+                // 连续发几百个请求容易被系统当作异常流量，也让 UI 线程饿死
+                if (index % 10 == 0) kotlinx.coroutines.delay(200)
             }
 
             // 图片也补一遍（生图页的独立作品不绑定会话，单独处理）
@@ -641,10 +659,13 @@ class ChatBackup(
 
         return lock.withLock {
             // 已存在就跳过：说明之前备份过（可能是上一轮回填成功，或增量已创建）
-            when (val h = client.head(key)) {
-                is OssClient.Result.Ok -> if (h.value.exists && h.value.size > 0) return@withLock true
+            val head: OssClient.Result<OssClient.HeadInfo> = client.head(key)
+            when (head) {
                 is OssClient.Result.Fatal -> return@withLock false
                 is OssClient.Result.Retryable -> return@withLock false
+                is OssClient.Result.Ok -> {
+                    if (head.value.exists && head.value.size > 0) return@withLock true
+                }
             }
 
             val conv = withContext(Dispatchers.IO) {
@@ -827,12 +848,15 @@ class ChatBackup(
         val pendingCount: Int = 0,
         val hasAbandoned: Boolean = false,
         val lastError: String = "",
+        /** 是否正在补传历史数据 */
+        val backfilling: Boolean = false,
     ) {
         /** 设置页小圆点颜色：灰/绿/黄/红 */
         val level: Level
             get() = when {
                 !enabled -> Level.OFF
                 hasAbandoned || lastError.isNotBlank() -> Level.ERROR
+                backfilling -> Level.PENDING
                 pendingCount > 0 -> Level.PENDING
                 else -> Level.OK
             }

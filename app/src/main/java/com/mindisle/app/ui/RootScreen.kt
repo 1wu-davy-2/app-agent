@@ -157,6 +157,21 @@ fun RootScreen(vm: AppViewModel) {
 
     // 生图完成：弹一条可点击的提示，点了直接进作品查看
     val imageFinished by vm.imageFinished.collectAsStateWithLifecycle()
+
+    // 发现新版本时弹窗：启动时静默检查，只有真有新版才出现
+    val updateRelease by vm.updateAvailable.collectAsStateWithLifecycle()
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    updateRelease?.let { rel ->
+        com.mindisle.app.ui.components.UpdateDialog(
+            release = rel,
+            currentVersion = com.mindisle.app.BuildConfig.VERSION_NAME,
+            onDownload = {
+                com.mindisle.app.data.update.openInBrowser(ctx, rel.downloadUrl)
+                vm.dismissUpdate()
+            },
+            onDismiss = { vm.dismissUpdate() },
+        )
+    }
     LaunchedEffect(imageFinished) {
         val ev = imageFinished ?: return@LaunchedEffect
         if (ev.isError) {
@@ -277,6 +292,14 @@ fun RootScreen(vm: AppViewModel) {
             }
         }
       }
+
+        // 新人引导：全屏覆盖，看完或跳过才消失
+        val onboarding by vm.showOnboarding.collectAsStateWithLifecycle()
+        if (onboarding) {
+            com.mindisle.app.ui.screens.OnboardingScreen(
+                onFinish = { vm.finishOnboarding() },
+            )
+        }
 
         SnackbarHost(
             hostState = snackbar,
