@@ -145,8 +145,8 @@ android {
         applicationId = "com.mindisle.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.1.2"
+        versionCode = 13
+        versionName = "1.1.3"
         vectorDrawables { useSupportLibrary = true }
 
         // 构建号：CI 打 tag 用 v{versionName}-build.{run_number}，
