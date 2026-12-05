@@ -34,6 +34,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val imageDb = com.mindisle.app.data.db.AppDatabase.get(app)
     val imageRepo = com.mindisle.app.data.repo.ImageRepository(app, imageDb, store, secrets)
 
+    /** 模型健康状态：内存 + filesDir 持久化 */
+    val healthStore = com.mindisle.app.data.health.ModelHealthStore(app)
+    /** 巡检调度器：启动跑一次，之后每小时一次 */
+    val healthMonitor = com.mindisle.app.data.health.ModelHealthMonitor(
+        store = healthStore,
+        checker = com.mindisle.app.data.health.ModelHealthChecker(),
+        secrets = secrets,
+        readRoot = { store.snapshot() },
+    )
+
+    /** 模型健康状态（providerId|modelId → 状态） */
+    val modelHealth = healthStore.states
+    /** 是否正在巡检 */
+    val healthChecking = healthMonitor.checking
+
+    /**
+     * 聊天备份到 OSS 的编排器。
+     * 独立于页面生命周期，失败静默，只在设置页显示一个状态圆点。
+     */
+    val backup = com.mindisle.app.data.backup.ChatBackup(app, imageDb, store, secrets)
+
+    /** 备份状态（设置页圆点用） */
+    val backupStatus = backup.status
+
     /** 作品列表（新→旧） */
     val imageWorks = imageRepo.works
     /** 生成任务列表 */
@@ -91,7 +115,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             store.ensureRoles(Seeds.roles)
             store.ensureSkills(Seeds.skills)
         }
+        // 启动备份消费循环，并补传上次进程被杀时没传完的记录。
+        // 内部吞掉所有异常，启动失败也不影响 App 正常使用。
+        runCatching { backup.start() }
+        // 清理上次生图被中断留下的「正在画…」占位消息（否则界面上永远转圈）
+        viewModelScope.launch {
+            runCatching { imageRepo.purgeStalePaintingPlaceholders() }
+        }
+        // 启动后自动巡检一次，之后每小时一次
+        healthMonitor.start()
     }
+
+    // ---------------------------------------------------------------- 模型健康
+
+    /** 手动触发一次全量检测（设置页/模型列表的「立即检测」按钮） */
+    fun recheckAllModels() {
+        viewModelScope.launch {
+            showToast("正在检测模型可用性…")
+            healthMonitor.checkAll()
+            val bad = modelHealth.value.values.count { it.isBlocked }
+            showToast(if (bad == 0) "所有模型均可用" else "$bad 个模型不可用")
+        }
+    }
+
+    /** 聊天报错时调用：若错误像上游故障，就即时探测这个模型 */
+    fun checkModelOnChatError(providerId: String, modelId: String, errorMessage: String) {
+        viewModelScope.launch {
+            val provider = store.snapshot().providers.firstOrNull { it.id == providerId } ?: return@launch
+            healthMonitor.checkOneOnError(provider, modelId, errorMessage)
+        }
+    }
+
+    /** 查询某模型的健康状态 */
+    fun healthOf(providerId: String, modelId: String) = healthStore.get(providerId, modelId)
 
     fun showToast(msg: String) { _toast.value = msg }
     fun clearToast() { _toast.value = null }
@@ -187,6 +243,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 保存备份配置。
+     *
+     * Secret 只在用户真的填了新值时才覆盖——界面上留空表示「不修改」，
+     * 避免用户改个桶名就把已存的 SK 清空。
+     */
+    fun saveBackupConfig(
+        bucket: String,
+        region: String,
+        endpoint: String,
+        ak: String,
+        sk: String?,
+    ) {
+        viewModelScope.launch {
+            val cur = store.snapshot().settings
+            val enc = if (sk.isNullOrBlank()) cur.backupSkEnc else secrets.encrypt(sk)
+            store.saveSettings(
+                cur.copy(
+                    backupBucket = bucket.trim(),
+                    backupRegion = region.trim(),
+                    backupEndpoint = endpoint.trim(),
+                    backupAk = ak.trim(),
+                    backupSkEnc = enc,
+                    // 配置改了就清掉上次的测试结果，避免显示过期的「连接成功」
+                    backupLastCheckError = "",
+                )
+            )
+            backup.syncNow()
+        }
+    }
+
     // ---------------------------------------------------------------- 会话
 
     fun startConversation(
@@ -209,6 +296,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteConversation(id: String) = viewModelScope.launch {
+        // 先把备份标记发出去，再删库——顺序反了就查不到会话信息了
+        runCatching { backup.enqueueDeleteConversation(id) }
+        // 顺手清理这个会话生成的图片文件，否则删了会话图还占着磁盘
+        runCatching { imageRepo.deleteWorksOfConversation(id) }
         repo.deleteConversation(id)
         showToast("已删除对话")
     }
@@ -402,6 +493,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { block() }
 
     override fun onCleared() {
+        healthMonitor.stop()
         speech.release()
         super.onCleared()
     }

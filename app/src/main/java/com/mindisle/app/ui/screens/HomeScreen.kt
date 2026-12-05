@@ -450,6 +450,8 @@ private fun RolePickerSheet(
     val ext = LocalExtendedColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val root by vm.root.collectAsStateWithLifecycle()
+    // 模型健康状态：创建会话选模型时据此标红不可用的模型
+    val healthMap by vm.modelHealth.collectAsStateWithLifecycle()
 
     var selectedRole by remember { mutableStateOf(roles.firstOrNull()) }
     // 优先用「服务商与模型」里钦点的默认模型；没设过才回退到第一个可用模型
@@ -618,14 +620,31 @@ private fun RolePickerSheet(
                     ) {
                         usable.forEach { prov ->
                             prov.models.filter { it.enabled }.forEach { m ->
+                                val h = healthMap[
+                                    com.mindisle.app.data.health.ModelHealthStore
+                                        .keyOfStatic(prov.id, m.modelId)
+                                ]
+                                val blocked = h?.isBlocked == true
                                 androidx.compose.material3.DropdownMenuItem(
+                                    enabled = !blocked,
                                     text = {
                                         Column {
-                                            Text(m.label, style = MaterialTheme.typography.bodyMedium)
                                             Text(
-                                                "${prov.name} · ${com.mindisle.app.util.Tokens.windowLabel(m.contextWindow)}",
+                                                m.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = if (blocked) ext.danger
+                                                else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            Text(
+                                                if (blocked) {
+                                                    "不可用 · ${h?.message?.takeIf { it.isNotBlank() } ?: ""}"
+                                                } else {
+                                                    "${prov.name} · ${com.mindisle.app.util.Tokens.windowLabel(m.contextWindow)}"
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = ext.muted,
+                                                color = if (blocked) ext.danger.copy(alpha = 0.8f)
+                                                else ext.muted,
+                                                maxLines = 1,
                                             )
                                         }
                                     },

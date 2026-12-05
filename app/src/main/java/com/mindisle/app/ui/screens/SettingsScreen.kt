@@ -359,6 +359,17 @@ fun SettingsScreen(
             }
 
             item {
+                SectionLabel("模型可用性")
+                ModelHealthCard(vm = vm)
+                Spacer(Modifier.height(14.dp))
+            }
+
+            item {
+                SectionLabel("备份")
+                BackupCard(vm = vm)
+            }
+
+            item {
                 SectionLabel("关于")
                 SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
                     Column {
