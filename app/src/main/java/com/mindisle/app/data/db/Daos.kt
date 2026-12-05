@@ -93,7 +93,7 @@ interface MessageDao {
         ImageTaskEntity::class,
         PendingBackupEntity::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -227,6 +227,23 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v8 → v9：image_works 增加 convId。
+         *
+         * 让聊天里的图能归到所属会话文件夹下，
+         * OSS 上呈现为 `{标题}_{convId8}/images/xxx.jpg`。
+         *
+         * 老数据填 ''（无归属，按生图页的全局 images/ 处理）。
+         * 同样必须带 DEFAULT，否则 ALTER TABLE 报错 / schema 校验不一致。
+         */
+        private val MIGRATION_8_9 = object : androidx.room.migration.Migration(8, 9) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `image_works` ADD COLUMN `convId` TEXT NOT NULL DEFAULT ''"
+                )
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -234,11 +251,11 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    // 提供 v1→…→v8 全链路，Room 会自动串联老库升级，不丢数据
+                    // 提供 v1→…→v9 全链路，Room 会自动串联老库升级，不丢数据
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
                         MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
-                        MIGRATION_7_8,
+                        MIGRATION_7_8, MIGRATION_8_9,
                     )
                     // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()

@@ -166,6 +166,19 @@ data class AppSettings(
     val backupBackfillDone: Boolean = false,
 
     /**
+     * 备份对象路径方案的版本号。
+     *
+     * 1（或 0，老数据）→ `chats/{convId}.jsonl` + `blobs/xx/sha.ext`
+     * 2             → `{标题}_{convId8}/chat.jsonl` + `{标题}_{convId8}/images/sha.ext`
+     *
+     * 路径一改，老对象就「找不到了」：回填以「新 key 是否存在」为幂等判据，
+     * 而 backupBackfillDone 已经是 true，不会重跑——结果新文件夹里只有增量，
+     * 历史全缺。所以升级时要把 [backupBackfillDone] 重置一次，
+     * 让回填按新路径重新铺一遍（老路径的对象不会被动，用户可自行删除）。
+     */
+    val backupPathScheme: Int = 1,
+
+    /**
      * 新人引导是否已看完。
      *
      * false 时启动会展示引导；用户看完或主动跳过都置 true，

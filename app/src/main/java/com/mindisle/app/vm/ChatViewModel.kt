@@ -131,7 +131,7 @@ class ChatViewModel(
                 images.mapNotNull { part ->
                     runCatching {
                         val bytes = android.util.Base64.decode(part.base64, android.util.Base64.DEFAULT)
-                        imageRepo.saveUserImage(bytes, part.mimeType)
+                        imageRepo.saveUserImage(bytes, part.mimeType, convId = convId)
                     }.getOrNull()?.id
                 }
             } else {

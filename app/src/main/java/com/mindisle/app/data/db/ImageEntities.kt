@@ -56,6 +56,14 @@ data class ImageWorkEntity(
      */
     @androidx.room.ColumnInfo(defaultValue = "'gen'")
     val source: String = "gen",
+    /**
+     * 所属会话 id。空表示「生图页的独立作品」，不属于任何会话。
+     *
+     * 用来把图片归到会话文件夹下（`{标题}_{convId8}/images/`），
+     * 用户打开 OSS 就能看到「这个会话的对话记录 + 它发过的图」在一起。
+     */
+    @androidx.room.ColumnInfo(defaultValue = "''")
+    val convId: String = "",
     val createdAt: Long,
 )
 

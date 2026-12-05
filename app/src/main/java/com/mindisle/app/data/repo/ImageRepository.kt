@@ -127,6 +127,8 @@ class ImageRepository(
         bytes: ByteArray,
         mime: String,
         fileName: String = "",
+        /** 所属会话，用于把图归到该会话的 OSS 文件夹下 */
+        convId: String = "",
     ): ImageWorkEntity? = runCatching {
         val id = java.util.UUID.randomUUID().toString()
         val dir = File(context.filesDir, "user_uploads").apply { mkdirs() }
@@ -150,6 +152,7 @@ class ImageRepository(
             // source="user" 才是「用户上传」的准标记，作品页和清理配额都靠它
             textToImage = false,
             source = "user",
+            convId = convId,
             createdAt = System.currentTimeMillis(),
         )
         db.imageWorkDao().upsert(work)

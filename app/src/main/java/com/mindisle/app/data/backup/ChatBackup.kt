@@ -373,7 +373,11 @@ class ChatBackup(
         convId: String,
         items: List<PendingBackupEntity>,
     ) {
-        val key = objectKey(cfg, device, "chats/$convId.jsonl")
+        // 用「标题_convId8」做文件夹，OSS 上可读
+        val title = withContext(Dispatchers.IO) {
+            runCatching { convDao.byId(convId)?.title }.getOrNull().orEmpty()
+        }
+        val key = objectKey(cfg, device, ConvFolder.chatPath(title, convId))
         val lock = lockFor(convId)
 
         // 先等回填跑完：否则增量会抢先创建对象，导致回填被 HEAD 判为「已备份」而跳过老消息
@@ -481,7 +485,16 @@ class ChatBackup(
                 }
 
                 // 已存在就跳过：内容寻址天然幂等，省一次 MB 级上传
-                val key = objectKey(cfg, device, BlobKey.path(sha, ext))
+                // 路径带会话归属：{标题}_{convId8}/images/sha.ext，
+                // 用户打开 OSS 就能看到「这个会话的对话 + 它发过的图」在一起
+                val convTitle = withContext(Dispatchers.IO) {
+                    if (item.convId.isBlank()) "" else
+                        runCatching { convDao.byId(item.convId)?.title }.getOrNull().orEmpty()
+                }
+                val key = objectKey(
+                    cfg, device,
+                    ConvFolder.imagePath(item.convId, convTitle, sha, ext),
+                )
                 val head = client.head(key)
                 if (head is OssClient.Result.Ok && head.value.exists) {
                     dao.markDone(item.id)
@@ -670,7 +683,26 @@ class ChatBackup(
     private suspend fun doBackfill() {
         val s = runCatching { store.snapshot().settings }.getOrNull() ?: return
         if (!s.backupEnabled) return
-        if (s.backupBackfillDone) return
+        // 路径方案升级（1 → 2：改用「标题_convId8」文件夹）时，
+        // 老对象的 key 全变了，但 backupBackfillDone 还是 true，
+        // 不重置的话回填不会跑，新文件夹里只有增量、历史全缺。
+        //
+        // 注意不要写成递归调用自己：万一 saveSettings 一直失败，
+        // 会无限递归直到栈溢出。这里用局部标记直接往下走。
+        var alreadyBackfilled = s.backupBackfillDone
+        if (s.backupPathScheme < CURRENT_PATH_SCHEME) {
+            runCatching {
+                store.saveSettings(
+                    s.copy(
+                        backupBackfillDone = false,
+                        backupPathScheme = CURRENT_PATH_SCHEME,
+                    )
+                )
+            }
+            // 不管存没存成功，本次都按「需要回填」处理，避免卡死
+            alreadyBackfilled = false
+        }
+        if (alreadyBackfilled) return
         val cfg = buildConfig() ?: return
 
         val client = OssClient(cfg)
@@ -691,7 +723,7 @@ class ChatBackup(
             var allOk = true
             var index = 0
             for (conv in convs) {
-                val ok = backfillOne(client, cfg, device, conv.id)
+                val ok = backfillOne(client, cfg, device, conv.id, conv.title)
                 if (!ok) allOk = false
                 index++
                 // 每 10 个会话让出一次：老用户可能有上百个会话，
@@ -713,8 +745,9 @@ class ChatBackup(
         cfg: OssConfig,
         device: String,
         convId: String,
+        convTitle: String = "",
     ): Boolean {
-        val key = objectKey(cfg, device, "chats/$convId.jsonl")
+        val key = objectKey(cfg, device, ConvFolder.chatPath(convTitle, convId))
         val lock = lockFor(convId)
 
         return lock.withLock {
@@ -810,7 +843,15 @@ class ChatBackup(
             } ?: return@forEach
             val ext = file.extension.ifBlank { "bin" }
             val sha = BlobKey.shaOf(bytes)
-            val key = objectKey(cfg, device, BlobKey.path(sha, ext))
+            // 有会话归属的图放进该会话文件夹，生图页作品放全局 images/
+            val convTitle = withContext(Dispatchers.IO) {
+                if (w.convId.isBlank()) "" else
+                    runCatching { convDao.byId(w.convId)?.title }.getOrNull().orEmpty()
+            }
+            val key = objectKey(
+                cfg, device,
+                ConvFolder.imagePath(w.convId, convTitle, sha, ext),
+            )
 
             // 已存在就跳过，省一次 MB 级上传
             val h = client.head(key)
@@ -954,6 +995,16 @@ class ChatBackup(
          * 新产生的图走实时入队（enqueueWorkBlob），不依赖这个扫描。
          */
         private const val SCAN_THROTTLE_MS = 30L * 60L * 1000L
+
+        /**
+         * 当前的对象路径方案版本。
+         *
+         * 1 = `chats/{convId}.jsonl` + `blobs/xx/sha.ext`（老）
+         * 2 = `{标题}_{convId8}/chat.jsonl` + `{标题}_{convId8}/images/sha.ext`
+         *
+         * 改动路径时必须 +1，否则老用户升级后回填不会重跑，历史数据在 OSS 上「消失」。
+         */
+        private const val CURRENT_PATH_SCHEME = 2
 
         /** 第 n 次失败后的等待：5s, 15s, 60s, 5min, 15min, 30min, 1h */
         private val BACKOFF_MS = longArrayOf(
