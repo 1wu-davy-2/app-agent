@@ -126,7 +126,18 @@ data class StoreRoot(
 )
 
 /** 一条待发送给模型的消息 */
-data class ChatTurn(val role: String, val content: String)
+/**
+ * 一轮对话消息。
+ *
+ * [reasoningContent] 只在「请求携带 tools」时才需要回传：
+ * DeepSeek 官方要求带 tools 的请求必须把历史轮次的 reasoning_content 完整回传，
+ * 否则返回 400。不带 tools 时传了也会被忽略，所以默认空串。
+ */
+data class ChatTurn(
+    val role: String,
+    val content: String,
+    val reasoningContent: String = "",
+)
 
 /**
  * 一张待发送的图片：base64 不含 data: 前缀。

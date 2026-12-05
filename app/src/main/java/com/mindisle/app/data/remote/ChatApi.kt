@@ -421,6 +421,11 @@ class ChatApi(
             put("tools", ChatTools.tools(fmt))
             // tool_choice 很多网关「接受 tools 但拒绝 tool_choice」，按档位决定
             if (fmt.sendToolChoice) put("tool_choice", "auto")
+            // DeepSeek V4 默认开思考模式，思考模式下 tool_choice 会 400，
+            // 官方解法是显式关闭思考模式
+            if (fmt.disableThinking) {
+                putJsonObject("thinking") { put("type", "disabled") }
+            }
         }
         putJsonArray("messages") {
             if (req.system.isNotBlank()) {
@@ -436,6 +441,13 @@ class ChatApi(
                     put("role", t.role)
                     if (i == lastUser) put("content", openAiVisionContent(t.content, req.images))
                     else put("content", t.content)
+                    // 带 tools 时必须回传 reasoning_content，否则 DeepSeek 返回 400。
+                    // 不带 tools 时传了会被忽略，所以只在启用工具时发送。
+                    if (req.enableImageTool && t.role == "assistant" &&
+                        t.reasoningContent.isNotBlank()
+                    ) {
+                        put("reasoning_content", t.reasoningContent)
+                    }
                 })
             }
         }
@@ -454,6 +466,11 @@ class ChatApi(
                     put("role", roleOf(t))
                     if (i == lastUser) put("content", responsesVisionContent(t.content, req.images))
                     else put("content", t.content)
+                    if (req.enableImageTool && t.role == "assistant" &&
+                        t.reasoningContent.isNotBlank()
+                    ) {
+                        put("reasoning_content", t.reasoningContent)
+                    }
                 })
             }
         }
@@ -488,8 +505,26 @@ class ChatApi(
             turns.forEachIndexed { i, t ->
                 add(buildJsonObject {
                     put("role", roleOf(t))
-                    if (i == lastUser) put("content", anthropicVisionContent(t.content, req.images))
-                    else put("content", t.content)
+                    if (i == lastUser) {
+                        put("content", anthropicVisionContent(t.content, req.images))
+                    } else if (req.enableImageTool && t.role == "assistant" &&
+                        t.reasoningContent.isNotBlank()
+                    ) {
+                        // Anthropic 的思维链是 content 数组里的 thinking 块，
+                        // 不能像 OpenAI 那样平铺成 reasoning_content
+                        put("content", buildJsonArray {
+                            add(buildJsonObject {
+                                put("type", "thinking")
+                                put("thinking", t.reasoningContent)
+                            })
+                            add(buildJsonObject {
+                                put("type", "text")
+                                put("text", t.content)
+                            })
+                        })
+                    } else {
+                        put("content", t.content)
+                    }
                 })
             }
         }

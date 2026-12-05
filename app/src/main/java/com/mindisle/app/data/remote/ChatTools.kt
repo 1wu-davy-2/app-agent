@@ -47,44 +47,59 @@ object ChatTools {
     /**
      * 工具声明的降级梯度。
      *
-     * 网关兼容性差异很大，实测遇到两类报错：
-     * - `400002 · tools.name is invalid or missing`：读的是顶层 name，不认嵌套的 function.name
-     * - `400001 · rejected by an internal MaaS component`：整个请求结构校验失败
-     *   常见原因：工具名含非法字符、`tool_choice` 被拒、`stream_options` 与 tools 冲突
+     * ## 真正的原因（已查证 DeepSeek 官方 + 腾讯云文档）
      *
-     * 所以按「先保守后激进」的顺序尝试：每种档位逐步剥离可能引起冲突的字段，
-     * 只要能跑通就用那一档。
+     * **模型本身都支持 tools**（DeepSeek V4 / GPT-4o / Claude 全支持），
+     * 报错来自两个跟「思考模式」相关的限制：
+     *
+     * 1. `deepseek-v4-*` 系列**默认开启思考模式**，而思考模式下
+     *    `tool_choice` 取 `required` / 指定函数会直接 400。
+     *    官方给的解法是显式传 `thinking: {"type":"disabled"}` 关掉思考。
+     *
+     * 2. 携带 `tools` 的请求，**后续每轮必须完整回传 `reasoning_content`**，
+     *    否则 400。这条最隐蔽，也是我们之前漏掉的。
+     *
+     * 所以真正的修法是：注入 tools 时同时关闭思考模式，并保证回传
+     * reasoning_content。下面的格式梯度只是兜底——万一某些中转对结构有额外要求。
      */
     enum class Format(
-        /** 是否发 tool_choice */
         val sendToolChoice: Boolean,
-        /** 是否发 stream_options */
         val sendStreamOptions: Boolean,
-        /** 用哪种结构 */
+        /** 是否发送 thinking:disabled 关闭思考模式 */
+        val disableThinking: Boolean,
         val shape: Shape,
+        val label: String,
     ) {
-        /** 标准 OpenAI，什么都不省 */
-        FULL(true, true, Shape.OPENAI_NESTED),
-        /** 去掉 stream_options（部分网关认为与 tools 冲突） */
-        NO_STREAM_OPTIONS(true, false, Shape.OPENAI_NESTED),
-        /** 再去掉 tool_choice（很多网关「接受 tools 但拒绝 tool_choice」） */
-        NO_CHOICE(false, false, Shape.OPENAI_NESTED),
-        /** 换成 Anthropic 扁平结构 + 无 choice */
-        ANTHROPIC_FLAT(false, false, Shape.ANTHROPIC_FLAT);
+        /** 标准 OpenAI + 关闭思考（DeepSeek V4 的正确姿势） */
+        FULL(true, true, true, Shape.OPENAI_NESTED, "标准+关思考"),
+        /** 保留思考模式，去掉 tool_choice */
+        THINKING_AUTO(false, true, false, Shape.OPENAI_NESTED, "思考+无 choice"),
+        /** 再去掉 stream_options */
+        THINKING_NO_STREAM(false, false, false, Shape.OPENAI_NESTED, "思考+极简"),
+        /** 顶层 name + parameters，不带 type */
+        FLAT_PLAIN(false, false, true, Shape.FLAT_PLAIN, "扁平无 type"),
+        /** 顶层 name + parameters + type */
+        FLAT_TYPED(false, false, true, Shape.FLAT_TYPED, "扁平带 type"),
+        /** Anthropic 原生 input_schema */
+        ANTHROPIC_FLAT(false, false, false, Shape.ANTHROPIC_FLAT, "Anthropic 结构");
 
         fun next(): Format? = when (this) {
-            FULL -> NO_STREAM_OPTIONS
-            NO_STREAM_OPTIONS -> NO_CHOICE
-            NO_CHOICE -> ANTHROPIC_FLAT
+            FULL -> THINKING_AUTO
+            THINKING_AUTO -> THINKING_NO_STREAM
+            THINKING_NO_STREAM -> FLAT_PLAIN
+            FLAT_PLAIN -> FLAT_TYPED
+            FLAT_TYPED -> ANTHROPIC_FLAT
             ANTHROPIC_FLAT -> null
         }
     }
 
-    enum class Shape { OPENAI_NESTED, ANTHROPIC_FLAT }
+    enum class Shape { OPENAI_NESTED, FLAT_PLAIN, FLAT_TYPED, ANTHROPIC_FLAT }
 
     /** 按指定档位产出 tools 数组 */
     fun tools(format: Format): JsonArray = when (format.shape) {
         Shape.OPENAI_NESTED -> openAiNested()
+        Shape.FLAT_PLAIN -> flatPlain()
+        Shape.FLAT_TYPED -> flatTyped()
         Shape.ANTHROPIC_FLAT -> anthropicFlat()
     }
 
@@ -100,6 +115,25 @@ object ChatTools {
         })
     }
 
+    /** 扁平且不带 type：{name, description, parameters} */
+    private fun flatPlain(): JsonArray = buildJsonArray {
+        add(buildJsonObject {
+            put("name", TOOL_GENERATE_IMAGE)
+            put("description", DESCRIPTION)
+            put("parameters", parametersSchema())
+        })
+    }
+
+    /** 扁平但带 type：{type, name, description, parameters} */
+    private fun flatTyped(): JsonArray = buildJsonArray {
+        add(buildJsonObject {
+            put("type", "function")
+            put("name", TOOL_GENERATE_IMAGE)
+            put("description", DESCRIPTION)
+            put("parameters", parametersSchema())
+        })
+    }
+
     /** Anthropic 原生：input_schema 而不是 parameters */
     private fun anthropicFlat(): JsonArray = buildJsonArray {
         add(buildJsonObject {
@@ -109,7 +143,7 @@ object ChatTools {
         })
     }
 
-    /** 参数 schema，两种结构共用 */
+    /** 参数 schema，各种结构共用 */
     private fun parametersSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {

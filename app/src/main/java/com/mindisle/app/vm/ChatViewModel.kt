@@ -311,9 +311,12 @@ class ChatViewModel(
                 break
             }
 
-            // 工具被网关拒绝：给用户一句可读说明，而不是静默不画图
+            // 工具被网关拒绝：说明这次没能画图，但对话本身继续
             if (gaveUpTools) {
-                appendToolNotice("当前模型/中转不支持工具调用，这一轮没法画图。换个支持 function calling 的模型试试。")
+                appendToolNotice(
+                    "这次没能画图：当前中转不接受工具调用格式（模型本身是支持的，是中转网关的兼容问题）。" +
+                        "可以在「生成」页手动生成。"
+                )
             }
 
             if (sb.isNotEmpty() || rb.isNotEmpty()) {

@@ -269,7 +269,14 @@ class ChatRepository(
         for (m in usable.asReversed()) {
             val cost = Tokens.estimate(m.content) + 8
             if (used + cost > budget && picked.isNotEmpty()) break
-            picked.addFirst(ChatTurn(m.role, m.content))
+            // reasoning 只在 assistant 消息上有意义，且带 tools 时必须回传
+            picked.addFirst(
+                ChatTurn(
+                    role = m.role,
+                    content = m.content,
+                    reasoningContent = if (m.role == "assistant") m.reasoning else "",
+                )
+            )
             used += cost
         }
         // 保证首条是 user（部分服务商要求）
