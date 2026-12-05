@@ -100,8 +100,16 @@ data class StoreRoot(
 /** 一条待发送给模型的消息 */
 data class ChatTurn(val role: String, val content: String)
 
-/** 一张待发送的图片：base64 不含 data: 前缀 */
-data class ImagePart(val mimeType: String, val base64: String)
+/**
+ * 一张待发送的图片：base64 不含 data: 前缀。
+ * [thumbBase64] 是同一张图的小缩略图，仅用于消息气泡回显——
+ * 不把原图存库，避免几十 MB 的 Base64 撑爆 Room。
+ */
+data class ImagePart(
+    val mimeType: String,
+    val base64: String,
+    val thumbBase64: String = "",
+)
 
 data class ChatRequest(
     val protocol: String,

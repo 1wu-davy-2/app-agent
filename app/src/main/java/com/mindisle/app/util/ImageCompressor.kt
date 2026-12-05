@@ -32,12 +32,17 @@ object ImageCompressor {
     private const val MIN_QUALITY = 40
     private const val MAX_ROUNDS = 10              // 兜底，避免极端图片死循环
 
+    /** 回显缩略图：长边 240px / q70，单张约 10-20KB，存库无压力 */
+    private const val THUMB_EDGE = 240
+    private const val THUMB_QUALITY = 70
+
     suspend fun compress(
         context: Context,
         uri: Uri,
     ): Result<ImagePart> = withContext(Dispatchers.IO) {
         // 当前持有的 bitmap，统一在 finally 里回收，避免中途缩放产生多份大图常驻内存
         var current: Bitmap? = null
+        var thumbBmp: Bitmap? = null
         try {
             // 1) 一次性读成字节数组
             val raw = readAll(context, uri)
@@ -49,7 +54,16 @@ object ImageCompressor {
                 if (scaled !== decoded) decoded.recycle()
             }
 
-            // 3) JPEG 压缩：先降质，质量到底后再逐步缩小尺寸，直到落在 1.5MB 内
+            // 3) 先做一张小缩略图（在降质降尺寸之前，画质最好）
+            thumbBmp = scaleDown(current!!, THUMB_EDGE)
+            val thumbB64 = Base64.encodeToString(
+                encodeJpeg(thumbBmp, THUMB_QUALITY),
+                Base64.NO_WRAP,
+            )
+            if (thumbBmp !== current) thumbBmp.recycle()
+            thumbBmp = null
+
+            // 4) JPEG 压缩：先降质，质量到底后再逐步缩小尺寸，直到落在 1.5MB 内
             var quality = START_QUALITY
             var jpeg = encodeJpeg(current!!, quality)
             var rounds = 0
@@ -68,14 +82,15 @@ object ImageCompressor {
                 jpeg = encodeJpeg(current!!, quality)
             }
 
-            // 4) Base64 内联，NO_WRAP 不插入换行
+            // 5) Base64 内联，NO_WRAP 不插入换行
             val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-            Result.success(ImagePart("image/jpeg", b64))
+            Result.success(ImagePart("image/jpeg", b64, thumbB64))
         } catch (t: Throwable) {
             // 协程取消要正常向上传递，不要吞成一次「压缩失败」
             if (t is CancellationException) throw t
             Result.failure<ImagePart>(IllegalStateException(friendlyMessage(t), t))
         } finally {
+            thumbBmp?.takeIf { !it.isRecycled }?.recycle()
             current?.takeIf { !it.isRecycled }?.recycle()
         }
     }

@@ -105,6 +105,9 @@ class ChatViewModel(
                 content = text.trim(),
                 createdAt = now,
                 sourceLabel = sourceLabel,
+                // 缩略图随消息落库，气泡才能回显「这条消息带了图」
+                imageThumbs = images.mapNotNull { it.thumbBase64.ifBlank { null } }
+                    .joinToString("\n"),
             )
             // 只写库，UI 由 DB Flow 驱动，避免同一条消息被追加两次
             repo.addMessage(userMsg)

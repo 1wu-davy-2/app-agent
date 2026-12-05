@@ -79,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -102,6 +103,7 @@ import com.mindisle.app.ui.components.Pill
 import com.mindisle.app.ui.components.TypingDots
 import com.mindisle.app.ui.theme.LocalExtendedColors
 import com.mindisle.app.util.ChatImporter
+import com.mindisle.app.util.DisplayNames
 import com.mindisle.app.util.ImageCompressor
 import com.mindisle.app.util.Tokens
 import com.mindisle.app.vm.AppViewModel
@@ -224,14 +226,8 @@ fun ChatScreen(
             val added = mutableListOf<Pair<String, ImagePart>>()
             var failed = 0
             uris.take(4).forEach { uri ->
-                val name = runCatching {
-                    val cursor = context.contentResolver.query(
-                        uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null
-                    )
-                    cursor?.use { c ->
-                        if (c.moveToFirst()) c.getString(0) else null
-                    }
-                }.getOrNull() ?: "图片"
+                // 与文档导入同源：查 DISPLAY_NAME，避免出现 document:1000289504 这种 id
+                val name = DisplayNames.resolve(context, uri, "图片")
                 ImageCompressor.compress(context, uri).onSuccess { part ->
                     added.add(name to part)
                 }.onFailure { failed++ }
@@ -495,15 +491,16 @@ fun ChatScreen(
                     Text("发送时一起提交", fontSize = 10.sp, color = ext.muted)
                 }
             }
-            // 图片附件 chips
+            // 图片附件 chips：缩略图 + 文件名，点击移除
             if (pendingImages.isNotEmpty()) {
                 Row(
                     Modifier.fillMaxWidth().padding(bottom = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    pendingImages.forEachIndexed { idx, (name, _) ->
-                        Box(
+                    pendingImages.forEachIndexed { idx, (name, part) ->
+                        Column(
                             Modifier
+                                .widthIn(max = 96.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .border(
                                     1.dp,
@@ -514,26 +511,18 @@ fun ChatScreen(
                                 .clickable(enabled = !sendingDoc) {
                                     pendingImages = pendingImages.toMutableList().also { it.removeAt(idx) }
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    Icons.Rounded.Image, null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Spacer(Modifier.width(5.dp))
-                                Text(
-                                    name.take(20),
-                                    fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 110.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("×", fontSize = 13.sp, color = ext.muted)
-                            }
+                            ImageThumb(part.thumbBase64, size = 60)
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                name,
+                                fontSize = 9.5.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -801,7 +790,9 @@ private fun MessageBubble(
     val clip = LocalClipboardManager.current
     val isUser = m.role == "user"
     // 导入的文档消息只展示预览，避免 Compose 再次排版几十万字符
-    val compactDoc = m.content.length > 2000 || (isUser && m.sourceLabel.isNotBlank())
+    // 只有「导入的文档」才渲染成文件卡片；普通超长文本仍按长消息处理
+    val isDocMessage = isUser && m.sourceLabel.isNotBlank()
+    val compactDoc = isDocMessage || m.content.length > 2000
     var showReasoning by remember { mutableStateOf(false) }
     var actionsExpanded by remember { mutableStateOf(false) }
     // 只有 AI 回复且拿到了用量/耗时才显示底部信息，用户消息保持干净
@@ -877,6 +868,21 @@ private fun MessageBubble(
                 Spacer(Modifier.height(7.dp))
             }
 
+            // 图片回显：用户发出的图片以缩略图网格展示在正文上方
+            val thumbs = remember(m.imageThumbs) {
+                m.imageThumbs.split("\n").map { it.trim() }.filter { it.isNotBlank() }
+            }
+            if (thumbs.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    thumbs.take(4).forEach { b64 ->
+                        ImageThumb(b64)
+                    }
+                }
+            }
+
             if (m.failed && m.content.isBlank()) {
                 Column {
                     Text(
@@ -903,12 +909,51 @@ private fun MessageBubble(
                     if (isUser) ext.onUserBubble else MaterialTheme.colorScheme.primary,
                     Modifier.padding(vertical = 3.dp)
                 )
+            } else if (isDocMessage) {
+                // 文档消息：显示成文件卡片，而不是「标题 + 300 字正文」的长文本块。
+                // 正文对用户没有阅读价值（本来就是 AI 读的），只保留文件名 + 体量 + 状态。
+                val docName = m.sourceLabel.substringBefore(" · ").ifBlank { "文档" }
+                val docFmt = m.sourceLabel.substringAfter(" · ", "").ifBlank {
+                    DisplayNames.formatOf(docName)
+                }
+                val fg = if (isUser) ext.onUserBubble else ext.onAiBubble
+                Row(
+                    Modifier
+                        .widthIn(max = 260.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(fg.copy(alpha = 0.10f))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.Rounded.Description, null,
+                        tint = fg.copy(alpha = 0.85f),
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f, fill = false)) {
+                        Text(
+                            docName,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = fg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "$docFmt · ${formatCharCount(m.content.length)} · 已加入对话",
+                            fontSize = 10.sp,
+                            color = fg.copy(alpha = 0.65f),
+                            maxLines = 1,
+                        )
+                    }
+                }
             } else if (compactDoc) {
+                // 非文档的超长消息（如粘贴了很长的文本）：保留预览卡片，避免 Compose 排版几十万字符
                 Column {
                     Text(
-                        if (isUser && m.sourceLabel.isNotBlank()) {
-                            "文档已导入（${m.content.length} 字符）"
-                        } else "长消息（${m.content.length} 字符）",
+                        "长消息（${m.content.length} 字符）",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = if (isUser) ext.onUserBubble else ext.onAiBubble,
@@ -921,12 +966,6 @@ private fun MessageBubble(
                         color = if (isUser) ext.onUserBubble else ext.onAiBubble,
                         maxLines = 8,
                         overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        "完整内容已保存在对话中，AI 可读取",
-                        fontSize = 10.sp,
-                        color = if (isUser) ext.onUserBubble.copy(alpha = 0.65f) else ext.onAiBubble.copy(alpha = 0.65f),
                     )
                 }
             } else {
@@ -1106,6 +1145,52 @@ private fun formatTokens(n: Int): String = if (n >= 1000) {
     String.format("%.1fk", n / 1000.0)
 } else n.toString()
 
+/** 字符数转人类可读体量：2887 → 2.9k 字符 */
+private fun formatCharCount(n: Int): String = if (n >= 1000) {
+    String.format("%.1fk 字符", n / 1000.0)
+} else "$n 字符"
+
+/**
+ * 消息气泡里的图片缩略图。
+ * 用原生 BitmapFactory 解码 Base64（不引入图片库），解码结果 remember 缓存，
+ * 尺寸固定 68dp 方形、圆角裁切，多张并排不撑破气泡。
+ */
+@Composable
+private fun ImageThumb(base64: String, size: Int = 68) {
+    val bmp = remember(base64) {
+        runCatching {
+            val bytes = android.util.Base64.decode(base64, android.util.Base64.NO_WRAP)
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }.getOrNull()
+    }
+    DisposableEffect(bmp) {
+        onDispose { bmp?.takeIf { !it.isRecycled }?.recycle() }
+    }
+    val painter = bmp?.let { androidx.compose.ui.graphics.painter.BitmapPainter(it.asImageBitmap()) }
+    Box(
+        Modifier
+            .size(size.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color.Black.copy(alpha = 0.06f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (painter != null) {
+            androidx.compose.foundation.Image(
+                painter = painter,
+                contentDescription = "图片",
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Icon(
+                Icons.Rounded.Image, null,
+                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 对话设置
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
@@ -1250,22 +1335,15 @@ private fun SmallButton(text: String, onClick: () -> Unit) {
     }
 }
 
-/** 根据文件名推断导入来源标签，如「聊天记录.json · JSON」 */
-private fun importSourceLabel(name: String?, raw: String): String {
+/** 根据文件名生成来源标签，如「聊天记录.json · JSON」；粘贴内容时按内容推断 */
+private fun buildSourceLabel(name: String?, raw: String): String {
     if (name.isNullOrBlank()) {
-        return if (raw.trimStart().startsWith("{") || raw.trimStart().startsWith("[")) "粘贴内容 · JSON" else "粘贴内容 · 文本"
+        return if (raw.trimStart().startsWith("{") || raw.trimStart().startsWith("[")) {
+            "粘贴内容 · JSON"
+        } else "粘贴内容 · 文本"
     }
     val clean = name.substringAfterLast('/').substringBefore('?')
-    val ext = clean.substringAfterLast('.', "").lowercase()
-    val fmt = when (ext) {
-        "json" -> "JSON"
-        "md", "markdown" -> "Markdown"
-        "txt" -> "文本"
-        "csv" -> "CSV"
-        "log" -> "日志"
-        else -> if (ext.isBlank()) "文件" else ext.uppercase()
-    }
-    return "$clean · $fmt"
+    return "$clean · ${DisplayNames.formatOf(clean)}"
 }
 
 // ------------------------------------------------------------------ 导入文档到当前对话
@@ -1302,7 +1380,9 @@ private fun ImportToChatSheet(
             uris.forEach { uri ->
                 ChatImporter.readTextLimited(context, uri).onSuccess { loaded ->
                     if (loaded.text.isNotBlank()) {
-                        val name = uri.lastPathSegment?.substringAfterLast('/') ?: "文档"
+                        // SAF 的 lastPathSegment 是 document id（如 document:1000289504），
+                        // 必须查 DISPLAY_NAME 才能拿到用户看到的真实文件名
+                        val name = DisplayNames.resolve(context, uri, "文档")
                         parts.add(name to loaded.text)
                         if (loaded.truncated) truncated = true
                     } else failed++
@@ -1313,8 +1393,12 @@ private fun ImportToChatSheet(
                 hint = "没有读取到有效内容（仅支持 UTF-8 文本）"
                 return@launch
             }
-            raw = parts.joinToString("\n\n") { (name, text) ->
-                "【文件：$name】\n$text"
+            // 单文件时正文不加「【文件：xxx】」前缀——文件名已经作为消息来源标签显示，
+            // 正文里再重复一遍既冗余又会被用户当成正文内容。多文件才用分隔符区分。
+            raw = if (parts.size == 1) {
+                parts.first().second
+            } else {
+                parts.joinToString("\n\n") { (name, text) -> "【文件：$name】\n$text" }
             }
             fileName = parts.first().first + if (parts.size > 1) " 等 ${parts.size} 份" else ""
             previewOnly = raw.length > 2000
@@ -1548,7 +1632,7 @@ private fun ImportToChatSheet(
                     )
                     .clickable(enabled = raw.isNotBlank() && !working) {
                         working = true
-                        onAppend(raw, importSourceLabel(fileName, raw)) { ok ->
+                        onAppend(raw, buildSourceLabel(fileName, raw)) { ok ->
                             working = false
                             if (!ok) hint = "导入失败，请检查内容格式或稍后重试"
                         }

@@ -79,7 +79,7 @@ interface MessageDao {
 
 @Database(
     entities = [ConversationEntity::class, MessageEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -103,6 +103,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v3 → v4：messages 增加 imageThumbs（随消息发出的图片缩略图） */
+        private val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN imageThumbs TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -110,8 +117,8 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    // 提供 v1→v2、v2→v3 全链路，Room 会自动串联老库升级，不丢数据
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    // 提供 v1→v2→v3→v4 全链路，Room 会自动串联老库升级，不丢数据
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()
                     .build()

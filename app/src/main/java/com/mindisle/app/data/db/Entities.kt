@@ -48,4 +48,9 @@ data class MessageEntity(
     val sourceLabel: String = "",
     /** 本轮 AI 回复耗时（毫秒），用户消息与占位为 0 */
     val durationMs: Long = 0,
+    /**
+     * 随消息一起发出的图片缩略图（Base64，多张用换行分隔）。
+     * 只存缩略图用于气泡回显，原图不落库，避免几十 MB 的 Base64 撑爆 Room。
+     */
+    val imageThumbs: String = "",
 )
