@@ -15,6 +15,10 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations ORDER BY pinned DESC, updatedAt DESC")
     fun observeAll(): Flow<List<ConversationEntity>>
 
+    /** 一次性取全部会话，历史回填用（按创建时间升序，老会话先传） */
+    @Query("SELECT * FROM conversations ORDER BY createdAt ASC")
+    suspend fun allOnce(): List<ConversationEntity>
+
     @Query("SELECT * FROM conversations WHERE id = :id")
     fun observeById(id: String): Flow<ConversationEntity?>
 
@@ -75,6 +79,10 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE conversationId = :cid AND createdAt > :after")
     suspend fun deleteAfter(cid: String, after: Long)
+
+    /** 按 imageWorkId 反查消息，用于清理残留的「正在画…」占位 */
+    @Query("SELECT * FROM messages WHERE imageWorkId = :workId")
+    suspend fun listByImageWorkId(workId: String): List<MessageEntity>
 }
 
 @Database(
@@ -83,8 +91,9 @@ interface MessageDao {
         MessageEntity::class,
         ImageWorkEntity::class,
         ImageTaskEntity::class,
+        PendingBackupEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -92,6 +101,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun imageWorkDao(): ImageWorkDao
     abstract fun imageTaskDao(): ImageTaskDao
+    abstract fun pendingBackupDao(): PendingBackupDao
 
     companion object {
         @Volatile private var INSTANCE: AppDatabase? = null
@@ -170,6 +180,36 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v6 → v7：新增备份待传队列表 */
+        private val MIGRATION_6_7 = object : androidx.room.migration.Migration(6, 7) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_backup` (
+                        `id` TEXT NOT NULL,
+                        `queue` TEXT NOT NULL,
+                        `convId` TEXT NOT NULL,
+                        `payload` TEXT NOT NULL,
+                        `attempts` INTEGER NOT NULL DEFAULT 0,
+                        `nextAttemptAt` INTEGER NOT NULL DEFAULT 0,
+                        `lastError` TEXT NOT NULL DEFAULT '',
+                        `status` TEXT NOT NULL DEFAULT 'pending',
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_backup_queue_createdAt` " +
+                        "ON `pending_backup` (`queue`, `createdAt`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_backup_convId` " +
+                        "ON `pending_backup` (`convId`)"
+                )
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -177,10 +217,10 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    // 提供 v1→…→v6 全链路，Room 会自动串联老库升级，不丢数据
+                    // 提供 v1→…→v7 全链路，Room 会自动串联老库升级，不丢数据
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
-                        MIGRATION_4_5, MIGRATION_5_6,
+                        MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
                     )
                     // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()

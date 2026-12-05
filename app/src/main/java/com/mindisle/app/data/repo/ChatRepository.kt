@@ -268,17 +268,28 @@ class ChatRepository(
 
     /** 从最新往回累加，超出预算则丢弃更早的消息（保留首条 system 语义已在 system 中） */
     private fun trimHistory(history: List<MessageEntity>, budget: Int): List<ChatTurn> {
-        val usable = history.filter { !it.failed && it.content.isNotBlank() && it.role != "system" }
+        // 图片消息的 content 是空串，但它承载了「AI 刚画过什么」这一关键上下文。
+        // 如果直接按 isNotBlank 过滤掉，用户说「再画暖一点」时 AI 完全不知道自己
+        // 上一张画的是什么，只能靠猜。这里把它转成一行占位文本送进上下文。
+        val usable = history.mapNotNull { m ->
+            when {
+                m.failed || m.role == "system" -> null
+                m.content.isNotBlank() -> m to m.content
+                m.imageWorkId.isNotBlank() &&
+                    m.imageWorkId != MessageEntity.PAINTING_PLACEHOLDER -> m to "[已生成一张图片并展示给用户]"
+                else -> null
+            }
+        }
         val picked = ArrayDeque<ChatTurn>()
         var used = 0
-        for (m in usable.asReversed()) {
-            val cost = Tokens.estimate(m.content) + 8
+        for ((m, text) in usable.asReversed()) {
+            val cost = Tokens.estimate(text) + 8
             if (used + cost > budget && picked.isNotEmpty()) break
             // reasoning 只在 assistant 消息上有意义，且带 tools 时必须回传
             picked.addFirst(
                 ChatTurn(
                     role = m.role,
-                    content = m.content,
+                    content = text,
                     reasoningContent = if (m.role == "assistant") m.reasoning else "",
                 )
             )

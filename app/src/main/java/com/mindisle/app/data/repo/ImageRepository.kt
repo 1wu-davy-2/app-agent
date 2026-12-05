@@ -9,6 +9,7 @@ import com.mindisle.app.data.remote.ImageApiClient
 import com.mindisle.app.data.secure.SecretBox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -104,6 +105,42 @@ class ImageRepository(
     }
 
     suspend fun clearFinishedTasks() = db.imageTaskDao().clearFinished()
+
+    /**
+     * 删除某个会话关联的所有作品（连同文件）。
+     *
+     * [ImageWorkEntity] 本身不存 conversationId（生图页的作品不属于任何会话），
+     * 所以通过 messages 表反查：找出该会话里所有 imageWorkId 非空的消息，
+     * 再按 id 删作品。这样聊天内生成的图会随会话一起清掉，
+     * 而生图页里独立生成、未被发进对话的图不受影响。
+     */
+    suspend fun deleteWorksOfConversation(convId: String): Int {
+        val workIds = runCatching {
+            db.messageDao().listByConversation(convId)
+                .mapNotNull { it.imageWorkId.takeIf { w -> w.isNotBlank() } }
+                .filter { it != com.mindisle.app.data.db.MessageEntity.PAINTING_PLACEHOLDER }
+                .toSet()
+        }.getOrDefault(emptySet())
+
+        var n = 0
+        workIds.forEach { wid ->
+            runCatching { deleteWork(wid) }.onSuccess { n++ }
+        }
+        return n
+    }
+
+    /**
+     * 清理残留的「正在画…」占位消息。
+     *
+     * 生图要等约 30 秒，如果这期间 App 被杀，占位消息会永久留在库里，
+     * 界面上一直转圈永不结束。启动时扫一遍删掉。
+     */
+    suspend fun purgeStalePaintingPlaceholders(): Int = runCatching {
+        val stale = db.messageDao()
+            .listByImageWorkId(com.mindisle.app.data.db.MessageEntity.PAINTING_PLACEHOLDER)
+        stale.forEach { db.messageDao().delete(it.id) }
+        stale.size
+    }.getOrDefault(0)
 
     fun consumeFinished() {
         _finishedEvent.value = null
@@ -264,96 +301,64 @@ class ImageRepository(
                 throw IllegalStateException(e.message ?: "生成失败")
             }
 
-            // 3) 落盘原图
+            // 3) 落盘原图 + 写库
+            //
+            // 这一段必须**不可取消**：OkHttp 的 execute() 是阻塞调用，
+            // 不响应协程取消。用户中途退出聊天页时，协程被 cancel，
+            // 但网络请求仍会跑完并把字节写到磁盘——如果此时 upsert 抛
+            // CancellationException，就会留下一个「有文件、无记录」的孤儿图，
+            // 永远不会被 pruneOverflow 清理，反复几次就是几十 MB 静默泄漏。
+            //
+            // NonCancellable 保证「写文件」与「写库」是一个原子单元：
+            // 要么都成功，要么都失败，绝不会只留下半截。
             val workId = UUID.randomUUID().toString()
-            val file = saveFile(workId, result.bytes, result.mimeType)
-                ?: throw IllegalStateException("图片保存失败，请检查存储空间")
+            val saved = withContext(NonCancellable) {
+                val f = saveFile(workId, result.bytes, result.mimeType)
+                    ?: return@withContext null
+                val w = ImageWorkEntity(
+                    id = workId,
+                    prompt = prompt,
+                    kind = ImageGenRequest.KIND_IMAGE,
+                    filePath = f.absolutePath,
+                    width = result.width,
+                    height = result.height,
+                    sizeBytes = f.length(),
+                    requestSize = size,
+                    textToImage = true,
+                    createdAt = System.currentTimeMillis(),
+                )
+                // 写库失败就把刚写的文件删掉，不留孤儿
+                val ok = runCatching { db.imageWorkDao().upsert(w) }.isSuccess
+                if (!ok) {
+                    runCatching { f.delete() }
+                    null
+                } else f
+            } ?: throw IllegalStateException("图片保存失败，请检查存储空间")
 
-            val work = ImageWorkEntity(
-                id = workId,
-                prompt = prompt,
-                kind = ImageGenRequest.KIND_IMAGE,
-                filePath = file.absolutePath,
-                width = result.width,
-                height = result.height,
-                sizeBytes = file.length(),
-                requestSize = size,
-                textToImage = true,
-                createdAt = System.currentTimeMillis(),
-            )
-            db.imageWorkDao().upsert(work)
-            pruneOverflow()
-
-            // 4) 产出给 AI 看的压缩图（长边 1024 / WebP，约 100–150KB）
-            onProgress("准备回传给模型…")
-            val compact = compressForModel(file)
+            withContext(NonCancellable) { pruneOverflow() }
 
             ToolGenResult(
                 workId = workId,
-                filePath = file.absolutePath,
+                filePath = saved.absolutePath,
                 width = result.width,
                 height = result.height,
-                compactBase64 = compact?.base64.orEmpty(),
-                compactMime = compact?.mimeType ?: "image/webp",
             )
         }
     }
 
+    /**
+     * 生图工具的结果。
+     *
+     * 注意这里**不含压缩图 Base64**：早先版本会额外做一次 4K 解码 + 缩放 + WebP 编码
+     * 产出一份给模型看的图，但调用方从未使用（上下文里只回传了文字），
+     * 等于每次画图白耗 300–800ms 和几 MB 内存。已移除。
+     */
     data class ToolGenResult(
         val workId: String,
         val filePath: String,
         val width: Int,
         val height: Int,
-        /** 给模型看的压缩图（Base64，不含 data: 前缀） */
-        val compactBase64: String,
-        val compactMime: String,
     )
-
-    /**
-     * 把原图压成适合上传给模型的尺寸：长边 1024、WebP q80。
-     * 4K 原图（约 4MB）压完通常只剩 100–150KB，肉眼几乎无差别。
-     */
-    private fun compressForModel(file: File): CompactImage? = runCatching {
-        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0) return@runCatching null
-
-        var sample = 1
-        val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
-        while (longEdge / (sample * 2) >= 1024) sample *= 2
-
-        val opts = android.graphics.BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
-        }
-        val src = android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
-            ?: return@runCatching null
-
-        // 精确缩到长边 1024
-        val le = maxOf(src.width, src.height)
-        val scaled = if (le > 1024) {
-            val r = 1024f / le
-            android.graphics.Bitmap.createScaledBitmap(
-                src,
-                (src.width * r).toInt().coerceAtLeast(1),
-                (src.height * r).toInt().coerceAtLeast(1),
-                true,
-            )
-        } else src
-
-        val bos = java.io.ByteArrayOutputStream()
-        val ok = scaled.compress(android.graphics.Bitmap.CompressFormat.WEBP, 80, bos)
-        // 压缩完已转成字节数组，bitmap 不再需要；交给 GC 回收即可。
-        // 不手动 recycle：万一这张 bitmap 被别处引用（如 UI 复用），会闪退。
-        if (!ok) return@runCatching null
-
-        CompactImage(
-            base64 = android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP),
-            mimeType = "image/webp",
-        )
-    }.getOrNull()
-
-    private data class CompactImage(val base64: String, val mimeType: String)
 
     companion object {
         private const val MAX_CONCURRENT = 2

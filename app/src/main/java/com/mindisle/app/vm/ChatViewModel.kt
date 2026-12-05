@@ -27,6 +27,11 @@ class ChatViewModel(
     private val imageRepo: com.mindisle.app.data.repo.ImageRepository? = null,
     /** 当前模型是否可注入生图工具（需支持多模态 + 已配置生图 Key） */
     private val imageToolAvailable: Boolean = false,
+    /**
+     * OSS 备份编排器。可为 null（未配置/未开启备份），
+     * 所有调用点都用 `?.` 安全调用，备份失败绝不影响主流程。
+     */
+    private val backup: com.mindisle.app.data.backup.ChatBackup? = null,
 ) : ViewModel() {
 
     private val _messages = MutableStateFlow<List<MessageEntity>>(emptyList())
@@ -50,8 +55,8 @@ class ChatViewModel(
     private var localStreaming: MessageEntity? = null
 
     companion object {
-        /** imageWorkId 取这个值时，气泡渲染成「正在画…」占位卡 */
-        const val PAINTING_PLACEHOLDER = "__painting__"
+        /** imageWorkId 取这个值时，气泡渲染成「正在画…」占位卡。定义在实体上，多层共用。 */
+        const val PAINTING_PLACEHOLDER = MessageEntity.PAINTING_PLACEHOLDER
 
         /**
          * 已确认不支持 tools 的「baseUrl|model」组合。
@@ -131,6 +136,8 @@ class ChatViewModel(
             // 只写库，UI 由 DB Flow 驱动，避免同一条消息被追加两次
             repo.addMessage(userMsg)
             onTitleMayChange()
+            // 用户消息立刻备份：即使随后 AI 请求失败，用户说的话也不会丢
+            runCatching { backup?.enqueueMessage(userMsg) }
 
             val assistantId = UUID.randomUUID().toString()
             val placeholder = MessageEntity(
@@ -371,18 +378,19 @@ class ChatViewModel(
                     genResult.onSuccess { r ->
                         // 占位消息替换为真实图片消息
                         repo.deleteMessage(paintId)
-                        repo.addMessage(
-                            MessageEntity(
-                                id = UUID.randomUUID().toString(),
-                                conversationId = convId,
-                                role = "assistant",
-                                content = "",
-                                createdAt = paintAt,
-                                modelLabel = conv.modelLabel,
-                                imageWorkId = r.workId,
-                                turnId = assistantId,
-                            )
+                        val imageMsg = MessageEntity(
+                            id = UUID.randomUUID().toString(),
+                            conversationId = convId,
+                            role = "assistant",
+                            content = "",
+                            createdAt = paintAt,
+                            modelLabel = conv.modelLabel,
+                            imageWorkId = r.workId,
+                            turnId = assistantId,
                         )
+                        repo.addMessage(imageMsg)
+                        // 图片消息落库后立刻备份（会同时触发 blob 上传）
+                        runCatching { backup?.enqueueMessage(imageMsg) }
                         // 回填给模型的工具结果：只说「画好了 + 提示词」，
                         // 不带 Base64，避免上下文暴涨（图片已作为独立气泡给用户看）
                         toolResultText = "已生成图片并展示给用户。图片提示词：${imagePrompt.take(200)}"
@@ -492,6 +500,10 @@ class ChatViewModel(
         _streaming.value = false
         streamStartedAt = 0L
         if (showError && errMsg.isNotBlank()) _error.value = errMsg
+
+        // 备份：只传「已落库、非失败」的最终内容。
+        // 放在最后一步，且内部吞掉所有异常，绝不影响上面任何 UI 状态。
+        runCatching { backup?.enqueueMessage(finalMsg) }
     }
 
     fun stop() {
@@ -512,6 +524,8 @@ class ChatViewModel(
                 _streamingId.value = null
                 _streaming.value = false
                 streamStartedAt = 0L
+                // 中断的回复同样值得备份——用户主动停止，内容仍然是他想要的
+                runCatching { backup?.enqueueMessage(finished) }
             }
         } else {
             localStreaming = null
@@ -522,7 +536,10 @@ class ChatViewModel(
     }
 
     fun editMessage(id: String, newContent: String) {
-        viewModelScope.launch { repo.editMessage(id, newContent) }
+        viewModelScope.launch {
+            repo.editMessage(id, newContent)
+            runCatching { backup?.enqueueEdit(id, newContent, convId) }
+        }
     }
 
     /** 追加结果：条数 + 是否按模型窗口截断过 */
@@ -614,7 +631,10 @@ class ChatViewModel(
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { block() }
 
     fun deleteMessage(id: String) {
-        viewModelScope.launch { repo.deleteMessage(id) }
+        viewModelScope.launch {
+            repo.deleteMessage(id)
+            runCatching { backup?.enqueueDelete(id, convId) }
+        }
     }
 
     fun clearError() { _error.value = null }

@@ -114,6 +114,38 @@ data class AppSettings(
     val imageLastGif: Boolean = false,
     /** 上次每帧时长 */
     val imageLastFrameMs: Int = 100,
+
+    // ---------------------------------------------------------------- 备份到 OSS
+    /** 备份总开关，默认关闭，由用户主动开启 */
+    val backupEnabled: Boolean = false,
+    /** 桶名，如 agent-xinyu */
+    val backupBucket: String = "",
+    /** 地域 ID，如 cn-shanghai。签名必须用它，填错会 403 */
+    val backupRegion: String = "cn-shanghai",
+    /** Endpoint，如 oss-cn-shanghai.aliyuncs.com（可省略协议头与桶名） */
+    val backupEndpoint: String = "oss-cn-shanghai.aliyuncs.com",
+    /** 对象前缀，默认 backup */
+    val backupPrefix: String = "backup",
+    /** AccessKeyId（明文，本身不是秘密，仍需配 Secret 才能用） */
+    val backupAk: String = "",
+    /** AccessKeySecret 密文，由 SecretBox 加密后落盘 */
+    val backupSkEnc: String = "",
+    /** 是否备份图片附件；关闭则只备份文本，最省流量 */
+    val backupImages: Boolean = true,
+    /** 图片是否仅 WiFi 上传（文本不受此限制） */
+    val backupImagesWifiOnly: Boolean = true,
+    /** 上次连通性测试时间，0 表示从未测过 */
+    val backupLastCheckAt: Long = 0,
+    /** 上次测试结果，空串表示成功，非空为失败原因（仅本地展示） */
+    val backupLastCheckError: String = "",
+    /**
+     * 历史回填是否已完成。
+     *
+     * 老用户升级后，库里已有几十上百个会话，这些数据只存在于 Room，
+     * 增量逻辑永远碰不到。首次开启备份时要把它们整体补传一遍。
+     * 传完置 true；中途被杀则保持 false，下次启动接着补（靠 HEAD 判断已传过的会话）。
+     */
+    val backupBackfillDone: Boolean = false,
 )
 
 @Serializable

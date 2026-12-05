@@ -63,4 +63,15 @@ data class MessageEntity(
      * 渲染时视觉上连在一起，删除/重生成也按 turn 处理。
      */
     val turnId: String = "",
-)
+) {
+    companion object {
+        /**
+         * 「正在画…」占位标记。
+         *
+         * 放在实体类上而不是 ViewModel 里，是因为仓储层、备份层、UI 层都要判断它。
+         * 如果某次生图被中断（进程被杀），这条占位消息会永久留在库里，
+         * 界面上永远转圈，所以启动时要专门清理一遍。
+         */
+        const val PAINTING_PLACEHOLDER = "__painting__"
+    }
+}
