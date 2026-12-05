@@ -227,10 +227,21 @@ class OssClient(
         }.getOrElse { e -> networkFailure(e) }
     }
 
-    /** 连通性测试：只看能不能读到桶，不暴露任何密钥内容 */
+    /**
+     * 连通性测试。
+     *
+     * 用 **PUT 一个几十字节的探针对象** 而不是 HEAD：备份对桶只需要 `oss:PutObject`
+     * 权限（写不读），如果 RAM 子账号按最小权限配成只允许 PutObject，
+     * HEAD 会返回 403，导致测试按钮误报「鉴权失败」。
+     * 用 PUT 探测，验证的正好是备份真正会用到的那条权限。
+     *
+     * 探针对象很小，费用可忽略；失败也不影响任何真实数据。
+     */
     fun ping(): Result<Unit> {
-        val key = "${config.prefix.trimEnd('/')}/.ping"
-        return when (val r = head(key)) {
+        val key = "${config.prefix.trimEnd('/')}/.probe"
+        val body = """{"t":"probe","ts":${System.currentTimeMillis()}}"""
+            .toByteArray(Charsets.UTF_8)
+        return when (val r = put(key, body, "application/json")) {
             is Result.Ok -> Result.Ok(Unit)
             is Result.Fatal -> r
             is Result.Retryable -> r

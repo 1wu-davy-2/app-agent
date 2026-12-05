@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +26,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Error
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
@@ -76,6 +80,9 @@ private const val DEFAULT_CONTEXT_WINDOW = 1_000_000
 private const val DEFAULT_MAX_OUTPUT = 65_536
 private const val DEFAULT_TEMPERATURE = 0.8f
 
+/** 检测结果的有效期：超过 1 小时就要重测 */
+private const val ONE_HOUR_MS = 60L * 60L * 1000L
+
 private data class ModelRow(
     val modelId: String,
     val displayName: String,
@@ -85,7 +92,19 @@ private data class ModelRow(
     var temperature: Float,
     var supportsVision: Boolean,
     var exists: Boolean,
-)
+    /**
+     * 检测结果。null 表示还没测过。
+     * 值来自 ModelProbe.Probe：status + message。
+     */
+    var probeStatus: String? = null,
+    var probeMessage: String = "",
+) {
+    /** 检测通过 */
+    val probeOk: Boolean get() = probeStatus == "ok"
+    /** 检测失败（不可用或配置错误） */
+    val probeFailed: Boolean
+        get() = probeStatus != null && probeStatus != "ok" && probeStatus != "testing"
+}
 
 @Composable
 fun ProviderEditScreen(
@@ -132,8 +151,86 @@ fun ProviderEditScreen(
     var pickerQuery by remember { mutableStateOf("") }
     var dialogMsg by remember { mutableStateOf<String?>(null) }
     var editRowIndex by remember { mutableStateOf<Int?>(null) }
+    /** 是否正在批量检测 */
+    var testing by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
+
+    /**
+     * 检测当前启用的模型。
+     *
+     * @param onlyIds 只测这些 modelId；null 表示测全部已启用的
+     */
+    fun runTest(onlyIds: List<String>? = null, onDone: (() -> Unit)? = null) {
+        if (baseUrl.isBlank()) { dialogMsg = "请先填写 Base URL"; return }
+        if (apiKey.isBlank()) { dialogMsg = "请先填写 API Key"; return }
+        val targets = rows.filter { it.selected && (onlyIds == null || it.modelId in onlyIds) }
+        if (targets.isEmpty()) { dialogMsg = "没有可检测的模型，请先勾选"; return }
+
+        testing = true
+        // 先全部置为「检测中」
+        targets.forEach { t ->
+            val i = rows.indexOfFirst { it.modelId == t.modelId }
+            if (i >= 0) rows[i] = rows[i].copy(probeStatus = "testing", probeMessage = "")
+        }
+
+        scope.launch {
+            vm.probeDraftModels(
+                protocol = protocol,
+                baseUrl = baseUrl.trim(),
+                apiKey = apiKey.trim(),
+                modelIds = targets.map { it.modelId },
+            ) { mid, probe ->
+                val i = rows.indexOfFirst { it.modelId == mid }
+                if (i >= 0) {
+                    rows[i] = rows[i].copy(
+                        probeStatus = probe.status,
+                        probeMessage = probe.message,
+                    )
+                }
+            }
+            testing = false
+            onDone?.invoke()
+        }
+    }
+
+    /** 真正执行保存（检测通过或无需检测时调用） */
+    fun doSave() {
+        val finalName = name.ifBlank {
+            runCatching { java.net.URI(baseUrl.trim()).host ?: "我的模型" }
+                .getOrDefault("我的模型") ?: "我的模型"
+        }
+        val models = rows.map { r ->
+            ModelConfig(
+                id = existing?.models?.firstOrNull { it.modelId == r.modelId }?.id
+                    ?: java.util.UUID.randomUUID().toString(),
+                modelId = r.modelId,
+                displayName = r.displayName,
+                contextWindow = r.contextWindow,
+                maxOutputTokens = r.maxOutput,
+                temperature = r.temperature,
+                enabled = r.selected,
+                supportsVision = r.supportsVision,
+            )
+        }
+        val pid = existing?.id ?: java.util.UUID.randomUUID().toString()
+        vm.saveProvider(
+            Provider(
+                id = pid,
+                name = finalName,
+                protocol = protocol,
+                baseUrl = baseUrl.trim(),
+                apiKeyEnc = vm.encryptKey(apiKey.trim()),
+                models = models,
+                createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+                lastFetchedAt = System.currentTimeMillis(),
+            )
+        )
+        // 检测结果只用于本页展示，不写任何持久化状态——
+        // 自动把模型标红会在中转偶发 502 时误伤，比不标更烦人。
+        vm.showToast("已保存")
+        onBack()
+    }
 
     fun doFetch() {
         if (baseUrl.isBlank()) { dialogMsg = "请先填写 Base URL"; return }
@@ -172,37 +269,23 @@ fun ProviderEditScreen(
                         .clickable {
                             if (baseUrl.isBlank()) { dialogMsg = "Base URL 不能为空"; return@clickable }
                             if (apiKey.isBlank()) { dialogMsg = "API Key 不能为空"; return@clickable }
-                            val finalName = name.ifBlank {
-                                runCatching { java.net.URI(baseUrl.trim()).host ?: "我的模型" }
-                                    .getOrDefault("我的模型") ?: "我的模型"
+
+                            // 保存前把还没测过的模型先测一遍，避免把「刚填的、
+                            // 根本没通」的模型直接存进去。已经测过的不重复测。
+                            val enabled = rows.filter { it.selected }
+                            if (enabled.isEmpty()) {
+                                dialogMsg = "请至少启用一个模型"; return@clickable
                             }
-                            val models = rows.map { r ->
-                                ModelConfig(
-                                    id = existing?.models?.firstOrNull { it.modelId == r.modelId }?.id
-                                        ?: java.util.UUID.randomUUID().toString(),
-                                    modelId = r.modelId,
-                                    displayName = r.displayName,
-                                    contextWindow = r.contextWindow,
-                                    maxOutputTokens = r.maxOutput,
-                                    temperature = r.temperature,
-                                    enabled = r.selected,
-                                    supportsVision = r.supportsVision,
-                                )
+                            val untested = enabled.filter { it.probeStatus == null }
+                            if (untested.isNotEmpty()) {
+                                dialogMsg = null
+                                // 测完自动继续保存
+                                runTest(onlyIds = untested.map { it.modelId }) {
+                                    doSave()
+                                }
+                                return@clickable
                             }
-                            vm.saveProvider(
-                                Provider(
-                                    id = existing?.id ?: java.util.UUID.randomUUID().toString(),
-                                    name = finalName,
-                                    protocol = protocol,
-                                    baseUrl = baseUrl.trim(),
-                                    apiKeyEnc = vm.encryptKey(apiKey.trim()),
-                                    models = models,
-                                    createdAt = existing?.createdAt ?: System.currentTimeMillis(),
-                                    lastFetchedAt = System.currentTimeMillis(),
-                                )
-                            )
-                            vm.showToast("已保存")
-                            onBack()
+                            doSave()
                         }
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
@@ -332,6 +415,49 @@ fun ProviderEditScreen(
             }
 
             if (rows.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                // 手动检测：不重新拉列表，只测当前已启用的模型连通性
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(ext.surfaceElevated)
+                        .clickable(enabled = !testing && !loading) { runTest() }
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (testing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.9.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "正在检测…",
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            Icon(
+                                Icons.Rounded.NetworkCheck, null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                "测试模型可用性",
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (rows.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
                 rows.forEachIndexed { idx, r ->
                     Row(
@@ -385,6 +511,25 @@ fun ProviderEditScreen(
                             }
                         }
                         Spacer(Modifier.width(8.dp))
+                        // 检测状态标记
+                        when {
+                            r.probeStatus == "testing" -> CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                strokeWidth = 1.8.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            r.probeOk -> Icon(
+                                Icons.Rounded.CheckCircle, "可用",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            r.probeFailed -> Icon(
+                                Icons.Rounded.Error, "不可用",
+                                tint = ext.danger,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
                         Column(horizontalAlignment = Alignment.End) {
                             Text(
                                 Tokens.windowLabel(r.contextWindow),
@@ -392,11 +537,22 @@ fun ProviderEditScreen(
                                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
                                 fontWeight = FontWeight.Medium,
                             )
-                            Text(
-                                "T ${String.format("%.1f", r.temperature)}",
-                                fontSize = 9.5.sp,
-                                color = ext.muted.copy(alpha = 0.7f),
-                            )
+                            if (r.probeFailed) {
+                                Text(
+                                    r.probeMessage.ifBlank { "不可用" },
+                                    fontSize = 9.sp,
+                                    color = ext.danger.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 110.dp),
+                                )
+                            } else {
+                                Text(
+                                    "T ${String.format("%.1f", r.temperature)}",
+                                    fontSize = 9.5.sp,
+                                    color = ext.muted.copy(alpha = 0.7f),
+                                )
+                            }
                         }
                     }
                 }
@@ -472,6 +628,10 @@ fun ProviderEditScreen(
                     )
                 }
                 showPicker = false
+                // 选完模型自动检测一遍，用户立刻能看到哪些能用
+                if (rows.isNotEmpty()) {
+                    runTest()
+                }
             },
             onDismiss = { showPicker = false },
         )

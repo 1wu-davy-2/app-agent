@@ -4,6 +4,10 @@ import android.content.Context
 import com.mindisle.app.data.db.AppDatabase
 import com.mindisle.app.data.db.MessageEntity
 import com.mindisle.app.data.db.PendingBackupEntity
+import com.mindisle.app.data.model.effectiveBackupAk
+import com.mindisle.app.data.model.effectiveBackupBucket
+import com.mindisle.app.data.model.effectiveBackupEndpoint
+import com.mindisle.app.data.model.effectiveBackupRegion
 import com.mindisle.app.data.prefs.StoreRepo
 import com.mindisle.app.data.secure.SecretBox
 import kotlinx.coroutines.CoroutineScope
@@ -532,7 +536,7 @@ class ChatBackup(
         val pending = runCatching { dao.pendingCount() }.getOrDefault(0)
         val abandoned = runCatching { dao.abandoned(1).size }.getOrDefault(0)
         val s = runCatching { store.snapshot().settings }.getOrNull()
-        val enabled = s?.backupEnabled == true && s.backupBucket.isNotBlank()
+        val enabled = s?.backupEnabled == true && s.effectiveBackupBucket.isNotBlank()
 
         _status.value = BackupStatus(
             enabled = enabled,
@@ -789,16 +793,28 @@ class ChatBackup(
     private suspend fun buildConfig(): OssConfig? {
         val s = runCatching { store.snapshot().settings }.getOrNull() ?: return null
         if (!s.backupEnabled) return null
-        if (s.backupBucket.isBlank()) return null
-        if (s.backupAk.isBlank()) return null
+
+        // 每一字段都做「设置页的值 → 内置值」的回落。
+        // 为什么不能只靠 AppSettings 的默认值：DataStore 里一旦存过空串，
+        // 反序列化就不会再取默认值，内置凭证永远用不上。
+        val bucket = s.effectiveBackupBucket
+        if (bucket.isBlank()) return null
+
+        val ak = s.effectiveBackupAk
+        if (ak.isBlank()) return null
+
+        // SK：优先用设置页填的（加密存 DataStore），
+        // 没填过就回落到 BuildConfig 里的内置明文。
+        // 内置值本来就在 APK 里，不需要也不应该再加密存一份。
         val sk = runCatching { secrets.decrypt(s.backupSkEnc) }.getOrDefault("")
+            .ifBlank { runCatching { com.mindisle.app.BuildConfig.OSS_SK }.getOrDefault("") }
         if (sk.isBlank()) return null
 
         return OssConfig(
-            bucket = s.backupBucket.trim(),
-            region = s.backupRegion.trim(),
-            endpoint = s.backupEndpoint.trim(),
-            ak = s.backupAk.trim(),
+            bucket = bucket.trim(),
+            region = s.effectiveBackupRegion.trim(),
+            endpoint = s.effectiveBackupEndpoint.trim(),
+            ak = ak.trim(),
             sk = sk,
             prefix = s.backupPrefix.trim().ifBlank { "backup" },
         )

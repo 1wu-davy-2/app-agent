@@ -116,24 +116,39 @@ data class AppSettings(
     val imageLastFrameMs: Int = 100,
 
     // ---------------------------------------------------------------- 备份到 OSS
-    /** 备份总开关，默认关闭，由用户主动开启 */
-    val backupEnabled: Boolean = false,
+    //
+    // 默认值来自 BuildConfig，也就是构建时从 local.properties / CI Secret 注入的
+    // 内置凭证。这样装好就能用，不需要每次手输。
+    // 用户在设置页改过的值会覆盖默认值（DataStore 里存了就不再取默认）。
+
+    /** 备份总开关。内置了凭证就默认开启，否则默认关闭等用户配置 */
+    val backupEnabled: Boolean = com.mindisle.app.BuildConfig.OSS_BUCKET.isNotBlank(),
     /** 桶名，如 agent-xinyu */
-    val backupBucket: String = "",
+    val backupBucket: String = com.mindisle.app.BuildConfig.OSS_BUCKET,
     /** 地域 ID，如 cn-shanghai。签名必须用它，填错会 403 */
-    val backupRegion: String = "cn-shanghai",
+    val backupRegion: String = com.mindisle.app.BuildConfig.OSS_REGION
+        .ifBlank { "cn-shanghai" },
     /** Endpoint，如 oss-cn-shanghai.aliyuncs.com（可省略协议头与桶名） */
-    val backupEndpoint: String = "oss-cn-shanghai.aliyuncs.com",
+    val backupEndpoint: String = com.mindisle.app.BuildConfig.OSS_ENDPOINT
+        .ifBlank { "oss-cn-shanghai.aliyuncs.com" },
     /** 对象前缀，默认 backup */
     val backupPrefix: String = "backup",
     /** AccessKeyId（明文，本身不是秘密，仍需配 Secret 才能用） */
-    val backupAk: String = "",
-    /** AccessKeySecret 密文，由 SecretBox 加密后落盘 */
+    val backupAk: String = com.mindisle.app.BuildConfig.OSS_AK,
+    /**
+     * AccessKeySecret 密文，由 SecretBox 加密后落盘。
+     * 内置凭证不写这里——BuildConfig 里本来就是明文，没必要再加密一份。
+     * 只有用户在设置页手填的 SK 才会加密存这里，并优先于内置值。
+     */
     val backupSkEnc: String = "",
     /** 是否备份图片附件；关闭则只备份文本，最省流量 */
     val backupImages: Boolean = true,
-    /** 图片是否仅 WiFi 上传（文本不受此限制） */
-    val backupImagesWifiOnly: Boolean = true,
+    /**
+     * 图片是否仅 WiFi 上传。
+     * 默认 false：移动数据和 WiFi 都传，用户不用每次操心。
+     * 流量紧张时可以打开。
+     */
+    val backupImagesWifiOnly: Boolean = false,
     /** 上次连通性测试时间，0 表示从未测过 */
     val backupLastCheckAt: Long = 0,
     /** 上次测试结果，空串表示成功，非空为失败原因（仅本地展示） */
@@ -164,6 +179,31 @@ data class StoreRoot(
     val settings: AppSettings = AppSettings(),
     val version: Int = 1,
 )
+
+/**
+ * 备份配置的「生效值」：设置页填过就用填的，没填过回落构建时内置的值。
+ *
+ * 为什么需要它：`AppSettings` 的默认值只在**反序列化缺字段时**生效。
+ * 如果用户之前的版本已经把空串存进了 DataStore，光靠默认值永远拿不到内置凭证。
+ * 所有读取备份配置的地方都统一走这里，避免各处判断不一致。
+ */
+val AppSettings.effectiveBackupBucket: String
+    get() = backupBucket.ifBlank { com.mindisle.app.BuildConfig.OSS_BUCKET }
+
+val AppSettings.effectiveBackupRegion: String
+    get() = backupRegion.ifBlank { com.mindisle.app.BuildConfig.OSS_REGION }
+        .ifBlank { "cn-shanghai" }
+
+val AppSettings.effectiveBackupEndpoint: String
+    get() = backupEndpoint.ifBlank { com.mindisle.app.BuildConfig.OSS_ENDPOINT }
+        .ifBlank { "oss-cn-shanghai.aliyuncs.com" }
+
+val AppSettings.effectiveBackupAk: String
+    get() = backupAk.ifBlank { com.mindisle.app.BuildConfig.OSS_AK }
+
+/** 构建时是否注入了内置凭证 */
+val AppSettings.hasBuiltInBackupCredentials: Boolean
+    get() = com.mindisle.app.BuildConfig.OSS_AK.isNotBlank()
 
 /** 一条待发送给模型的消息 */
 /**

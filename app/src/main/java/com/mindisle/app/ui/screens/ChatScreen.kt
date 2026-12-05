@@ -146,8 +146,6 @@ fun ChatScreen(
     }
     val messages by chatVm.messages.collectAsStateWithLifecycle()
     val streaming by chatVm.streaming.collectAsStateWithLifecycle()
-    // 模型健康状态：模型切换面板据此标红不可用的模型
-    val healthMap by vm.modelHealth.collectAsStateWithLifecycle()
     val streamingId by chatVm.streamingId.collectAsStateWithLifecycle()
     val usage by chatVm.usage.collectAsStateWithLifecycle()
     val error by chatVm.error.collectAsStateWithLifecycle()
@@ -190,14 +188,6 @@ fun ChatScreen(
     var conv by remember { mutableStateOf<ConversationEntity?>(null) }
     LaunchedEffect(convId) {
         vm.repo.conversation(convId).collect { conv = it }
-    }
-
-    // 聊天报错时：若看起来是上游故障，立刻探测当前模型并更新健康状态。
-    // 这样模型列表会马上标红，用户不用等下一轮 1 小时巡检。
-    LaunchedEffect(error) {
-        val msg = error ?: return@LaunchedEffect
-        val c = conv ?: return@LaunchedEffect
-        vm.checkModelOnChatError(c.providerId, c.modelId, msg)
     }
 
     val role = root.roles.firstOrNull { it.id == conv?.roleId }
@@ -988,7 +978,6 @@ fun ChatScreen(
             providers = providers,
             currentProviderId = conv?.providerId ?: "",
             currentModelId = conv?.modelId ?: "",
-            healthMap = healthMap,
             onDismiss = { showModelPicker = false },
             onPick = { prov, m ->
                 showModelPicker = false
@@ -2273,7 +2262,6 @@ private fun ModelSwitchSheet(
     providers: List<com.mindisle.app.data.model.Provider>,
     currentProviderId: String,
     currentModelId: String,
-    healthMap: Map<String, com.mindisle.app.data.health.ModelHealth>,
     onDismiss: () -> Unit,
     onPick: (com.mindisle.app.data.model.Provider, com.mindisle.app.data.model.ModelConfig) -> Unit,
     onManage: () -> Unit,
@@ -2342,23 +2330,15 @@ private fun ModelSwitchSheet(
                         }
                         items(prov.models.filter { it.enabled }, key = { "m_${prov.id}_${it.id}" }) { m ->
                             val on = prov.id == currentProviderId && m.id == currentModelId
-                            // 健康状态：不可用/配置错误的模型标红并禁止选择
-                            val health = healthMap[
-                                com.mindisle.app.data.health.ModelHealthStore.keyOfStatic(prov.id, m.modelId)
-                            ]
-                            val blocked = health?.isBlocked == true
                             Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(11.dp))
                                     .background(
-                                        when {
-                                            blocked -> ext.danger.copy(alpha = 0.07f)
-                                            on -> MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
-                                            else -> ext.surfaceElevated
-                                        }
+                                        if (on) MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
+                                        else ext.surfaceElevated
                                     )
-                                    .clickable(enabled = !blocked) { onPick(prov, m) }
+                                    .clickable { onPick(prov, m) }
                                     .padding(horizontal = 12.dp, vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -2366,41 +2346,20 @@ private fun ModelSwitchSheet(
                                     Text(
                                         m.label,
                                         fontSize = 13.sp,
-                                        color = when {
-                                            blocked -> ext.danger
-                                            on -> MaterialTheme.colorScheme.primary
-                                            else -> MaterialTheme.colorScheme.onSurface
-                                        },
+                                        color = if (on) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface,
                                         fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (blocked) {
-                                        // 显示失败原因，让用户知道是上游挂了还是配置错了
-                                        Text(
-                                            health?.message?.takeIf { it.isNotBlank() }
-                                                ?: "当前不可用",
-                                            fontSize = 10.sp,
-                                            color = ext.danger.copy(alpha = 0.85f),
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    } else {
-                                        Text(
-                                            "${Tokens.windowLabel(m.contextWindow)} · T ${String.format("%.1f", m.temperature)}",
-                                            fontSize = 10.5.sp,
-                                            color = ext.muted,
-                                        )
-                                    }
-                                }
-                                when {
-                                    blocked -> Text(
-                                        "不可用",
-                                        fontSize = 10.sp,
-                                        color = ext.danger,
-                                        fontWeight = FontWeight.Medium,
+                                    Text(
+                                        "${Tokens.windowLabel(m.contextWindow)} · T ${String.format("%.1f", m.temperature)}",
+                                        fontSize = 10.5.sp,
+                                        color = ext.muted,
                                     )
-                                    on -> Text(
+                                }
+                                if (on) {
+                                    Text(
                                         "当前",
                                         fontSize = 10.5.sp,
                                         color = MaterialTheme.colorScheme.primary,

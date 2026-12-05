@@ -13,6 +13,9 @@ import com.mindisle.app.data.model.Provider
 import com.mindisle.app.data.model.Role
 import com.mindisle.app.data.model.Skill
 import com.mindisle.app.data.model.StoreRoot
+import com.mindisle.app.data.model.effectiveBackupBucket
+import com.mindisle.app.data.model.effectiveBackupEndpoint
+import com.mindisle.app.data.model.effectiveBackupRegion
 import com.mindisle.app.data.prefs.StoreRepo
 import com.mindisle.app.data.remote.ChatApi
 import com.mindisle.app.data.repo.ChatRepository
@@ -34,21 +37,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 生图仓库：任务队列 + 落盘 + 作品记录 */
     private val imageDb = com.mindisle.app.data.db.AppDatabase.get(app)
     val imageRepo = com.mindisle.app.data.repo.ImageRepository(app, imageDb, store, secrets)
-
-    /** 模型健康状态：内存 + filesDir 持久化 */
-    val healthStore = com.mindisle.app.data.health.ModelHealthStore(app)
-    /** 巡检调度器：启动跑一次，之后每小时一次 */
-    val healthMonitor = com.mindisle.app.data.health.ModelHealthMonitor(
-        store = healthStore,
-        checker = com.mindisle.app.data.health.ModelHealthChecker(),
-        secrets = secrets,
-        readRoot = { store.snapshot() },
-    )
-
-    /** 模型健康状态（providerId|modelId → 状态） */
-    val modelHealth = healthStore.states
-    /** 是否正在巡检 */
-    val healthChecking = healthMonitor.checking
 
     /**
      * 聊天备份到 OSS 的编排器。
@@ -145,36 +133,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             runCatching { imageRepo.purgeStalePaintingPlaceholders() }
         }
-        // 启动后自动巡检一次，之后每小时一次
-        healthMonitor.start()
         // 静默检查更新：只在新版存在时弹窗，失败不打扰
         checkUpdate(silent = true)
         // 没看过引导就展示一次
         maybeShowOnboarding()
     }
-
-    // ---------------------------------------------------------------- 模型健康
-
-    /** 手动触发一次全量检测（设置页/模型列表的「立即检测」按钮） */
-    fun recheckAllModels() {
-        viewModelScope.launch {
-            showToast("正在检测模型可用性…")
-            healthMonitor.checkAll()
-            val bad = modelHealth.value.values.count { it.isBlocked }
-            showToast(if (bad == 0) "所有模型均可用" else "$bad 个模型不可用")
-        }
-    }
-
-    /** 聊天报错时调用：若错误像上游故障，就即时探测这个模型 */
-    fun checkModelOnChatError(providerId: String, modelId: String, errorMessage: String) {
-        viewModelScope.launch {
-            val provider = store.snapshot().providers.firstOrNull { it.id == providerId } ?: return@launch
-            healthMonitor.checkOneOnError(provider, modelId, errorMessage)
-        }
-    }
-
-    /** 查询某模型的健康状态 */
-    fun healthOf(providerId: String, modelId: String) = healthStore.get(providerId, modelId)
 
     // ---------------------------------------------------------------- 版本更新
 
@@ -360,6 +323,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val cur = store.snapshot().settings
             val enc = if (sk.isNullOrBlank()) cur.backupSkEnc else secrets.encrypt(sk)
+
+            // 只有「桶 / 地域 / Endpoint」真的变了才需要重新全量扫一遍。
+            // 否则用户每次点开对话框按保存都会触发一次全量回填，白跑一堆 HEAD 请求。
+            val targetChanged = bucket.trim() != cur.effectiveBackupBucket ||
+                region.trim() != cur.effectiveBackupRegion ||
+                endpoint.trim() != cur.effectiveBackupEndpoint
+
             store.saveSettings(
                 cur.copy(
                     backupBucket = bucket.trim(),
@@ -369,8 +339,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     backupSkEnc = enc,
                     // 配置改了就清掉上次的测试结果，避免显示过期的「连接成功」
                     backupLastCheckError = "",
-                    // 换了桶/端点，之前的回填标记作废，需要重新扫一遍
-                    backupBackfillDone = false,
+                    backupBackfillDone = if (targetChanged) false else cur.backupBackfillDone,
                 )
             )
             // 设置已落盘后再触发，否则回填读到的还是旧配置
@@ -443,6 +412,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun encryptKey(plain: String): String = secrets.encrypt(plain)
 
     fun decryptKey(enc: String): String = secrets.decrypt(enc)
+
+    // ------------------------------------------------- 编辑页：草稿态模型检测
+
+    /** 探测工具（复用同一个 OkHttp 连接池） */
+    private val draftProbe = com.mindisle.app.data.remote.ModelProbe()
+
+    /**
+     * 检测一组「还没保存」的模型配置。
+     *
+     * 编辑服务商页面里，模型列表是本地草稿（rows），还没进 Store，
+     * 所以直接构造临时 Provider 去探测。结果只回传给 UI，不落任何状态——
+     * 用户可能取消保存，不该留下痕迹。
+     *
+     * @param onResult 每个模型探完回调一次 (modelId, Probe)
+     */
+    suspend fun probeDraftModels(
+        protocol: String,
+        baseUrl: String,
+        apiKey: String,
+        modelIds: List<String>,
+        onResult: (String, com.mindisle.app.data.remote.ModelProbe.Probe) -> Unit,
+    ) {
+        if (baseUrl.isBlank() || apiKey.isBlank() || modelIds.isEmpty()) return
+
+        // 用一个临时 Provider 承载协议/地址/额外头
+        val temp = com.mindisle.app.data.model.Provider(
+            id = "__draft__",
+            name = "draft",
+            protocol = protocol,
+            baseUrl = baseUrl.trim(),
+        )
+        modelIds.forEachIndexed { idx, mid ->
+            val probe = draftProbe.probe(temp, mid, apiKey)
+            onResult(mid, probe)
+            // 间隔一下，避免瞬时限流
+            if (idx < modelIds.size - 1) kotlinx.coroutines.delay(300)
+        }
+    }
 
     fun maskKey(enc: String): String = secrets.mask(secrets.decrypt(enc))
 
@@ -597,7 +604,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { block() }
 
     override fun onCleared() {
-        healthMonitor.stop()
         speech.release()
         super.onCleared()
     }

@@ -38,6 +38,30 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # 把 OSS 备份凭证写进 local.properties（该文件已被 .gitignore 忽略，
+      # 不会进仓库）。值来自 GitHub Secrets，Actions 会自动在日志里打码。
+      # 没配置这些 Secret 也能构建，只是 APK 里不带内置凭证。
+      - name: Inject OSS credentials
+        env:
+          OSS_BUCKET: ${{ secrets.MINDISLE_OSS_BUCKET }}
+          OSS_REGION: ${{ secrets.MINDISLE_OSS_REGION }}
+          OSS_ENDPOINT: ${{ secrets.MINDISLE_OSS_ENDPOINT }}
+          OSS_AK: ${{ secrets.MINDISLE_OSS_AK }}
+          OSS_SK: ${{ secrets.MINDISLE_OSS_SK }}
+        run: |
+          : > local.properties
+          echo "sdk.dir=$ANDROID_HOME" >> local.properties
+          if [ -n "$OSS_BUCKET" ];   then echo "oss.bucket=$OSS_BUCKET"     >> local.properties; fi
+          if [ -n "$OSS_REGION" ];   then echo "oss.region=$OSS_REGION"     >> local.properties; fi
+          if [ -n "$OSS_ENDPOINT" ]; then echo "oss.endpoint=$OSS_ENDPOINT" >> local.properties; fi
+          if [ -n "$OSS_AK" ];       then echo "oss.ak=$OSS_AK"             >> local.properties; fi
+          if [ -n "$OSS_SK" ];       then echo "oss.sk=$OSS_SK"             >> local.properties; fi
+          if [ -n "$OSS_AK" ]; then
+            echo "已注入内置 OSS 凭证，APK 开箱即可备份"
+          else
+            echo "未配置 MINDISLE_OSS_* Secret，APK 将不带内置凭证（不影响构建）"
+          fi
+
       - name: Build debug APK
         run: |
           chmod +x ./gradlew
@@ -45,6 +69,10 @@ jobs:
           # App 内检查更新时用它和 release tag 里的 build.N 比较
           export MINDISLE_BUILD=${{ github.run_number }}
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Wipe credentials
+        if: always()
+        run: rm -f local.properties
 
       - name: Prepare artifact
         id: prep
