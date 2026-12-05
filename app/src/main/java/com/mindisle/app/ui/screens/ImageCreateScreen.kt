@@ -39,15 +39,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mindisle.app.data.ImagePresets
 import com.mindisle.app.data.model.ImageGenRequest
+import com.mindisle.app.data.model.ImagePart
 import com.mindisle.app.ui.components.Pill
 import com.mindisle.app.ui.theme.LocalExtendedColors
+import kotlinx.coroutines.launch
 
 /**
  * 生成设置页。
@@ -73,7 +77,39 @@ fun ImageCreateScreen(
     var textToImage by remember { mutableStateOf(true) }
     var showSizeMenu by remember { mutableStateOf(false) }
 
-    val canSubmit = prompt.isNotBlank()
+    // 图生图的参考图：压缩后的 ImagePart 列表
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val refImages = remember { androidx.compose.runtime.mutableStateListOf<ImagePart>() }
+    var pickingRef by remember { mutableStateOf(false) }
+
+    val pickLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        pickingRef = true
+        scope.launch {
+            // 复用现有的压缩逻辑：长边 1600 / WebP，约 200–500KB
+            val r = com.mindisle.app.util.ImageCompressor.compress(context, uri)
+            r.onSuccess { part ->
+                if (refImages.size < 16) {
+                    refImages.add(part)
+                } else {
+                    android.widget.Toast
+                        .makeText(context, "最多 16 张", android.widget.Toast.LENGTH_SHORT)
+                        .show()
+                }
+            }.onFailure { e ->
+                android.widget.Toast
+                    .makeText(context, e.message ?: "图片读取失败", android.widget.Toast.LENGTH_SHORT)
+                    .show()
+            }
+            pickingRef = false
+        }
+    }
+
+    // 图生图必须至少有一张参考图，否则没有可「改」的对象
+    val canSubmit = prompt.isNotBlank() && (textToImage || refImages.isNotEmpty())
 
     Column(
         Modifier
@@ -140,33 +176,92 @@ fun ImageCreateScreen(
             }
             Spacer(Modifier.height(14.dp))
 
+            // ------------------------------------------------------ 参考图（仅图生图）
+            if (!textToImage) {
+                SectionLabel("参考图", "最多 16 张，单张 ≤10MB")
+                Spacer(Modifier.height(7.dp))
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, ext.hairline, RoundedCornerShape(12.dp))
+                        .padding(10.dp),
+                ) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        items(refImages.size) { idx ->
+                            RefThumb(
+                                part = refImages[idx],
+                                onRemove = { refImages.removeAt(idx) },
+                            )
+                        }
+                        if (refImages.size < 16) {
+                            item {
+                                Box(
+                                    Modifier
+                                        .size(64.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .border(
+                                            1.5.dp,
+                                            ext.hairline,
+                                            RoundedCornerShape(9.dp),
+                                        )
+                                        .clickable(enabled = !pickingRef) { pickLauncher.launch("image/*") },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (pickingRef) {
+                                        androidx.compose.material3.CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    } else {
+                                        Text("+", fontSize = 20.sp, color = ext.muted)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(7.dp))
+                    Text(
+                        "图生图会让参考图里的主体动起来或按指令修改。" +
+                            "GIF 每帧固定 512×512，横竖图会被重新构图，建议先裁成 1:1、主体放中间。",
+                        fontSize = 10.sp,
+                        lineHeight = 15.sp,
+                        color = ext.muted,
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+
             // ------------------------------------------------------ 内置模板
             SectionLabel("内置模板", "点一下填入，可继续改")
-            Spacer(Modifier.height(7.dp))
+            Spacer(Modifier.height(6.dp))
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(11.dp))
                     .background(MaterialTheme.colorScheme.surface)
-                    .border(1.dp, ext.hairline, RoundedCornerShape(12.dp))
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .border(1.dp, ext.hairline, RoundedCornerShape(11.dp))
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 ImagePresets.grouped().forEach { (cat, list) ->
                     Column {
                         Text(
                             cat,
-                            fontSize = 9.5.sp,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = ext.muted,
+                            color = ext.muted.copy(alpha = 0.9f),
                         )
-                        Spacer(Modifier.height(5.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Spacer(Modifier.height(4.dp))
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             items(list, key = { it.id }) { p ->
                                 val on = prompt.trim() == p.prompt.trim()
                                 Row(
                                     Modifier
-                                        .clip(RoundedCornerShape(9.dp))
+                                        .clip(RoundedCornerShape(7.dp))
                                         .background(
                                             if (on) MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
                                             else MaterialTheme.colorScheme.surfaceVariant
@@ -175,18 +270,18 @@ fun ImageCreateScreen(
                                             if (on) Modifier.border(
                                                 1.dp,
                                                 MaterialTheme.colorScheme.primary,
-                                                RoundedCornerShape(9.dp)
+                                                RoundedCornerShape(7.dp)
                                             ) else Modifier
                                         )
                                         .clickable { prompt = p.prompt }
-                                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(p.emoji, fontSize = 13.sp)
-                                    Spacer(Modifier.width(5.dp))
+                                    Text(p.emoji, fontSize = 11.sp)
+                                    Spacer(Modifier.width(4.dp))
                                     Text(
                                         p.name,
-                                        fontSize = 11.sp,
+                                        fontSize = 10.5.sp,
                                         fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (on) MaterialTheme.colorScheme.primary
                                         else MaterialTheme.colorScheme.onSurface,
@@ -406,6 +501,7 @@ fun ImageCreateScreen(
                                 frameCount = 16,
                                 frameDurationMs = frameMs,
                                 textToImage = textToImage,
+                                referenceImages = if (textToImage) emptyList() else refImages.toList(),
                             )
                         )
                     },
@@ -430,6 +526,62 @@ fun ImageCreateScreen(
     }
 }
 
+/** 参考图缩略：解码 Base64 显示，右上角可删除 */
+@Composable
+private fun RefThumb(
+    part: ImagePart,
+    onRemove: () -> Unit,
+) {
+    val ext = LocalExtendedColors.current
+    val bmp = remember(part.base64) {
+        runCatching {
+            val bytes = android.util.Base64.decode(part.base64, android.util.Base64.NO_WRAP)
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }.getOrNull()
+    }
+    // 不手动 recycle：Compose 的 BitmapPainter 异步绘制，提前回收会闪退
+    val painter = bmp?.let {
+        androidx.compose.ui.graphics.painter.BitmapPainter(it.asImageBitmap())
+    }
+    Box(Modifier.size(64.dp)) {
+        Box(
+            Modifier
+                .size(64.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (painter != null) {
+                androidx.compose.foundation.Image(
+                    painter = painter,
+                    contentDescription = null,
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text("图", fontSize = 12.sp, color = ext.muted)
+            }
+        }
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .padding(2.dp)
+                .size(17.dp)
+                .clip(CircleShape)
+                .background(ext.danger)
+                .clickable { onRemove() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "×",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = androidx.compose.ui.graphics.Color.White,
+            )
+        }
+    }
+}
+
 private val FRAME_PRESETS = listOf(
     60 to "极快 60ms",
     100 to "顺滑 100ms",
@@ -438,8 +590,7 @@ private val FRAME_PRESETS = listOf(
 )
 
 @Composable
-private fun SectionLabel(title: String, hint: String) {
-    val ext = LocalExtendedColors.current
+private fun SectionLabel(title: String, hint: String) {    val ext = LocalExtendedColors.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
             title,

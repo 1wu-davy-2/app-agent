@@ -55,7 +55,9 @@ class ImageApiClient(
         req: ImageGenRequest,
     ): Result<ImageGenResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = buildEndpoint(baseUrl)
+            // 图生图走 /v1/images/edits，文生图走 /v1/images/generations
+            val isEdit = !req.textToImage && req.referenceImages.isNotEmpty()
+            val url = if (isEdit) buildEditEndpoint(baseUrl) else buildEndpoint(baseUrl)
             val body = buildBody(req).toString()
                 .toRequestBody("application/json; charset=utf-8".toMediaType())
 
@@ -76,9 +78,22 @@ class ImageApiClient(
         }
     }
 
+    /** 图生图端点：/v1/images/edits */
+    private fun buildEditEndpoint(baseUrl: String): String {
+        val b = baseUrl.trim().trimEnd('/')
+        return when {
+            b.endsWith("/images/edits") -> b
+            b.endsWith("/images/generations") -> b.removeSuffix("/generations") + "/edits"
+            b.endsWith("/v1") -> "$b/images/edits"
+            else -> "$b/v1/images/edits"
+        }
+    }
+
     // ---------------------------------------------------------------- 请求体
 
     private fun buildBody(req: ImageGenRequest): JsonObject = buildJsonObject {
+        val isEdit = !req.textToImage && req.referenceImages.isNotEmpty()
+
         put("model", MODEL_ID)
         put("prompt", req.prompt)
         put("size", req.size)
@@ -94,12 +109,13 @@ class ImageApiClient(
             put("frame_duration_ms", roundTo10(req.frameDurationMs))
             // GIF 固定正方形，比例参数不生效
             put("size", "1024x1024")
-        } else {
+        } else if (!isEdit) {
+            // edits 端点不需要 response_format
             put("response_format", "url")
         }
 
         // 图生图：参考图以 Base64 data URI 放进 images 数组
-        if (!req.textToImage && req.referenceImages.isNotEmpty()) {
+        if (isEdit) {
             putJsonArray("images") {
                 req.referenceImages.take(16).forEach { ref ->
                     add(buildJsonObject {
