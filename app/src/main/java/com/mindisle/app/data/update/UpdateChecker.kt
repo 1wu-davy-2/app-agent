@@ -75,12 +75,12 @@ class UpdateChecker {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val text = resp.body?.string().orEmpty()
-                parse(text)
+                parse(text, repo)
             }
         }.getOrNull()
     }
 
-    private fun parse(text: String): Release? {
+    private fun parse(text: String, repo: String): Release? {
         val o = json.parseToJsonElement(text).jsonObject
         val tag = o["tag_name"]?.jsonPrimitive?.contentOrNull ?: return null
         val body = o["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -91,14 +91,34 @@ class UpdateChecker {
         val buildNumber = Regex("""build\.(\d+)""").find(tag)
             ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
 
-        // 优先用 release 里挂的 APK asset，没有才回退到 html_url
+        // 优先用 release 里挂的 APK asset（浏览器打开即下载）
         val assets = o["assets"] as? kotlinx.serialization.json.JsonArray
         val apkUrl = assets?.firstOrNull { el ->
             val a = el as? JsonObject ?: return@firstOrNull false
             a["name"]?.jsonPrimitive?.contentOrNull?.endsWith(".apk", true) == true
-        }?.jsonObject?.get("browser_download_url")?.jsonPrimitive?.contentOrNull
+        }?.let { el ->
+            // 用 as? 而不是 .jsonObject：后者在类型不符时会抛异常，
+            // 直接让整个 parse 失败（弹窗都不出现），比拿不到直链更糟
+            (el as? JsonObject)?.get("browser_download_url")
+                ?.jsonPrimitive?.contentOrNull
+        }
 
+        // ## 为什么要多一层兜底
+        //
+        // 用户反馈点「去下载」跳到了 Release 页面（releases/tag/xxx），
+        // 还得再手动点一次 Assets 里的文件才真正开始下载。
+        // 说明那次 assets 解析没拿到直链，退回了 html_url。
+        //
+        // 所以这里加一条确定性的拼装：GitHub 的下载路径是固定格式
+        //   releases/download/{tag}/{assetName}
+        // 只要知道 tag 和文件名就能拼出来，不依赖 API 返回的 assets 结构。
+        // 这样即使 assets 字段缺失/解析失败，也能直达下载。
+        //
+        // 最后才回退 html_url：那是 Release 页面，需要用户再点一次，
+        // 属于「有总比没有好」的兜底。
         val downloadUrl = apkUrl
+            ?: "https://github.com/$repo/releases/download/$tag/$APK_NAME"
+                .takeIf { tag.isNotBlank() }
             ?: o["html_url"]?.jsonPrimitive?.contentOrNull
             ?: return null
 
@@ -115,6 +135,9 @@ class UpdateChecker {
     companion object {
         /** 应用所在仓库 */
         const val REPO = "1wu-davy-2/app-agent"
+
+        /** CI 产出的 APK 文件名（见 .github/workflows/build.yml 的 out/ 命名） */
+        const val APK_NAME = "MindIsle-debug.apk"
 
         /**
          * 判断是否有新版。
