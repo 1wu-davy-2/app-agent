@@ -5,6 +5,61 @@ import com.mindisle.app.data.model.Skill
 
 object Seeds {
 
+    /**
+     * 单个会话最多挂载的技能数量。
+     *
+     * 为什么定 5：
+     * 技能不是「功能开关」，而是一段直接拼进 system prompt 的行为指令，
+     * 它们彼此会互相覆盖。比如「深度倾听」要求先接住情绪、别急着给方案，
+     * 「落地行动」却要求给出具体步骤；「暧昧大师」「示好不卑微」「吃醋与不安」
+     * 三条的重叠度也很高。挂太多时模型会平均分配注意力，每条都只执行一半，
+     * 反而不如不挂。
+     *
+     * 实测 5 条以内基本不打架；超过 8 条开始明显互相稀释。
+     * 取 5 而不是 8，是因为 25 个技能里挑 5 个是一次有意识的取舍，
+     * 而允许挑 8 个会让人倾向于「差不多都勾上」，等于放弃筛选。
+     */
+    const val MAX_SKILLS_PER_CONVERSATION = 5
+
+    /**
+     * 每个内置角色创建会话时默认勾选的技能。
+     *
+     * 不写进 Role 数据类，是因为老用户的角色数据已经落盘，
+     * 只有 `ensureRoles` 在列表为空时才会播种，加字段也补不到他们身上。
+     * 用 roleId 查表可以对新老用户一致生效。
+     *
+     * 危机识别（安全）刻意放进陪伴类和梳理类角色的默认组合：
+     * 这是唯一一条与安全相关的技能，不该让用户自己去发现。
+     */
+    val roleDefaultSkills: Map<String, List<String>> = mapOf(
+        "role_companion" to listOf(
+            "skill_active_listen",
+            "skill_name_the_feeling",
+            "skill_crisis",
+        ),
+        "role_therapist" to listOf(
+            "skill_active_listen",
+            "skill_cbt_reframe",
+            "skill_socratic",
+            "skill_action_plan",
+            "skill_crisis",
+        ),
+        "role_relationship" to listOf(
+            "skill_translate_tone",
+            "skill_boundary",
+            "skill_topic_expand",
+        ),
+        "role_coder" to emptyList(),
+        "role_writer" to emptyList(),
+        "role_free" to emptyList(),
+    )
+
+    /** 取某个角色的推荐技能（过滤掉已被用户禁用/删除的） */
+    fun defaultSkillsFor(roleId: String?, available: Collection<String>): List<String> {
+        val ids = roleDefaultSkills[roleId].orEmpty()
+        return ids.filter { it in available }.take(MAX_SKILLS_PER_CONVERSATION)
+    }
+
     val roles: List<Role> = listOf(
         Role(
             id = "role_companion",

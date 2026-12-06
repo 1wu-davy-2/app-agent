@@ -38,6 +38,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -122,6 +124,9 @@ import com.mindisle.app.util.Tokens
 import com.mindisle.app.vm.AppViewModel
 import com.mindisle.app.vm.ChatViewModel
 import kotlinx.coroutines.launch
+
+/** 单会话技能挂载上限，与 [com.mindisle.app.data.Seeds.MAX_SKILLS_PER_CONVERSATION] 保持一致 */
+private const val MAX_SKILLS = com.mindisle.app.data.Seeds.MAX_SKILLS_PER_CONVERSATION
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -1001,6 +1006,21 @@ fun ChatScreen(
                 if (sid in cur) cur.remove(sid) else cur.add(sid)
                 vm.updateConversationSkills(convId, cur)
             },
+            onClearSkills = {
+                vm.updateConversationSkills(convId, emptyList())
+                vm.showToast("已取消全部技能")
+            },
+            onLimitReached = {
+                vm.showToast("最多挂载 $MAX_SKILLS 个技能，先取消一个")
+            },
+            onApplyRecommended = {
+                val ids = com.mindisle.app.data.Seeds.defaultSkillsFor(
+                    role?.id,
+                    root.skills.filter { it.enabled }.map { it.id }.toSet(),
+                )
+                vm.updateConversationSkills(convId, ids)
+                vm.showToast("已套用 ${ids.size} 个推荐技能")
+            },
             onOpenSettings = { showSettingsSheet = false; onOpenSettings() },
         )
     }
@@ -1769,6 +1789,9 @@ private fun ConversationSettingsSheet(
     onDismiss: () -> Unit,
     onSavePrompt: (String) -> Unit,
     onToggleSkill: (String) -> Unit,
+    onClearSkills: () -> Unit,
+    onLimitReached: () -> Unit,
+    onApplyRecommended: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val ext = LocalExtendedColors.current
@@ -1797,6 +1820,10 @@ private fun ConversationSettingsSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 30.dp)
                 .heightIn(max = 620.dp)
+                // 关键：内置技能有 25 个，纵向铺开远超 620dp。
+                // 之前这里只有 heightIn 没有 verticalScroll，超出的部分被直接裁掉，
+                // 用户只能看到最前面几条技能，后面的和「管理模型与技能」按钮都点不到。
+                .verticalScroll(rememberScrollState())
         ) {
             Text("对话设置", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onSurface)
             Spacer(Modifier.height(16.dp))
@@ -1833,32 +1860,108 @@ private fun ConversationSettingsSheet(
             }
 
             Spacer(Modifier.height(20.dp))
-            Text("技能挂载", style = MaterialTheme.typography.labelMedium, color = ext.muted, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("技能挂载", style = MaterialTheme.typography.labelMedium, color = ext.muted, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "${activeSkillIds.size}/$MAX_SKILLS",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (activeSkillIds.size >= MAX_SKILLS) ext.danger else MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.weight(1f))
+                if (activeSkillIds.isNotEmpty()) {
+                    Text(
+                        "全部取消",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onClearSkills() }
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "技能是追加给模型的行为指令，同时挂太多会互相稀释，建议 $MAX_SKILLS 个以内",
+                style = MaterialTheme.typography.labelSmall,
+                color = ext.muted,
+            )
+            // 老会话是在「默认勾选」这个改动之前建的，skillIdsCsv 里可能一个都没有。
+            // 不自动改用户数据，给一个一键套用的入口，点一下才写。
+            val recommended = remember(role?.id, allSkills) {
+                com.mindisle.app.data.Seeds.defaultSkillsFor(
+                    role?.id,
+                    allSkills.filter { it.enabled }.map { it.id }.toSet(),
+                )
+            }
+            if (recommended.isNotEmpty() && recommended.toSet() != activeSkillIds) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
+                        .clickable { onApplyRecommended() }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "套用「${role?.name ?: "当前角色"}」推荐技能（${recommended.size} 个）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
             Spacer(Modifier.height(8.dp))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                allSkills.forEach { s ->
+                // 已挂载的排前面，避免它们在 25 条里被滚到看不见的位置
+                val ordered = remember(allSkills, activeSkillIds) {
+                    allSkills.sortedByDescending { it.id in activeSkillIds }
+                }
+                ordered.forEach { s ->
                     val on = s.id in activeSkillIds
+                    val full = !on && activeSkillIds.size >= MAX_SKILLS
                     Row(
                         Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(11.dp))
-                            .background(if (on) MaterialTheme.colorScheme.primary.copy(alpha = 0.09f) else ext.surfaceElevated)
-                            .clickable { onToggleSkill(s.id) }
+                            .background(
+                                when {
+                                    on -> MaterialTheme.colorScheme.primary.copy(alpha = 0.09f)
+                                    full -> ext.surfaceElevated.copy(alpha = 0.5f)
+                                    else -> ext.surfaceElevated
+                                }
+                            )
+                            .clickable { if (!full) onToggleSkill(s.id) else onLimitReached() }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text(
-                                s.name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    s.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = when {
+                                        on -> MaterialTheme.colorScheme.primary
+                                        full -> ext.muted.copy(alpha = 0.6f)
+                                        else -> MaterialTheme.colorScheme.onSurface
+                                    },
+                                    fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
+                                )
+                                if (s.category.isNotBlank()) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        s.category,
+                                        fontSize = 10.sp,
+                                        color = ext.muted.copy(alpha = 0.75f),
+                                    )
+                                }
+                            }
                             if (s.description.isNotBlank()) {
                                 Text(
                                     s.description,
                                     fontSize = 11.sp,
-                                    color = ext.muted,
+                                    color = if (full) ext.muted.copy(alpha = 0.55f) else ext.muted,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1869,8 +1972,11 @@ private fun ConversationSettingsSheet(
                                 .size(19.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (on) MaterialTheme.colorScheme.primary
-                                    else ext.muted.copy(alpha = 0.2f)
+                                    when {
+                                        on -> MaterialTheme.colorScheme.primary
+                                        full -> ext.muted.copy(alpha = 0.1f)
+                                        else -> ext.muted.copy(alpha = 0.2f)
+                                    }
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {

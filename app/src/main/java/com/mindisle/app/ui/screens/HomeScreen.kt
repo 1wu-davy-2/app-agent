@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -72,6 +74,9 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+
+/** 单会话技能挂载上限，与 [com.mindisle.app.data.Seeds.MAX_SKILLS_PER_CONVERSATION] 保持一致 */
+private const val MAX_SKILLS = com.mindisle.app.data.Seeds.MAX_SKILLS_PER_CONVERSATION
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -479,6 +484,20 @@ private fun RolePickerSheet(
         if (selectedRole == null) selectedRole = roles.firstOrNull { it.id == "role_companion" } ?: roles.firstOrNull()
     }
 
+    // 角色自带的推荐技能：只在用户还没手动动过技能时跟随角色变化自动铺上。
+    // 一旦用户手动勾/取消过，就不再覆盖他的选择——否则切个角色就把挑选结果清空了。
+    val enabledSkillIds = remember(root.skills) {
+        root.skills.filter { it.enabled }.map { it.id }.toSet()
+    }
+    var skillsTouched by remember { mutableStateOf(false) }
+    LaunchedEffect(selectedRole?.id, enabledSkillIds) {
+        if (!skillsTouched) {
+            selectedSkills = com.mindisle.app.data.Seeds
+                .defaultSkillsFor(selectedRole?.id, enabledSkillIds)
+                .toSet()
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -498,6 +517,10 @@ private fun RolePickerSheet(
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 26.dp)
+                // 25 个技能铺成 FlowRow 后会超出屏幕高度，必须可滚动，
+                // 否则底部的「开始对话」按钮被裁掉，用户以为面板坏了。
+                .heightIn(max = 640.dp)
+                .verticalScroll(rememberScrollState())
         ) {
             Text(
                 "开始新对话",
@@ -654,10 +677,27 @@ private fun RolePickerSheet(
                     Text("技能", style = MaterialTheme.typography.labelMedium, color = ext.muted, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (selectedSkills.isEmpty()) "可选" else "已选 ${selectedSkills.size}",
+                        if (selectedSkills.isEmpty()) "可选" else "已选 ${selectedSkills.size}/$MAX_SKILLS"
+                        ,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = if (selectedSkills.size >= MAX_SKILLS)
+                            ext.danger else MaterialTheme.colorScheme.primary,
                     )
+                    Spacer(Modifier.weight(1f))
+                    if (selectedSkills.isNotEmpty()) {
+                        Text(
+                            "清空",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.muted,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    skillsTouched = true
+                                    selectedSkills = emptySet()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
                 }
                 Spacer(Modifier.height(9.dp))
                 androidx.compose.foundation.layout.FlowRow(
@@ -665,12 +705,16 @@ private fun RolePickerSheet(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {                    availableSkills.forEach { s ->
                         val on = s.id in selectedSkills
+                        val full = !on && selectedSkills.size >= MAX_SKILLS
                         Box(
                             Modifier
                                 .clip(RoundedCornerShape(9.dp))
                                 .background(
-                                    if (on) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                    else ext.surfaceElevated
+                                    when {
+                                        on -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                        full -> ext.surfaceElevated.copy(alpha = 0.45f)
+                                        else -> ext.surfaceElevated
+                                    }
                                 )
                                 .androidBorder(
                                     if (on) 1.dp else 0.dp,
@@ -678,18 +722,34 @@ private fun RolePickerSheet(
                                     9.dp
                                 )
                                 .clickable {
-                                    selectedSkills = if (on) selectedSkills - s.id else selectedSkills + s.id
+                                    skillsTouched = true
+                                    selectedSkills = when {
+                                        on -> selectedSkills - s.id
+                                        selectedSkills.size >= MAX_SKILLS -> selectedSkills
+                                        else -> selectedSkills + s.id
+                                    }
+                                    if (full) vm.showToast("最多挂载 $MAX_SKILLS 个技能，先取消一个")
                                 }
                                 .padding(horizontal = 11.dp, vertical = 7.dp)
                         ) {
                             Text(
                                 s.name,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                color = when {
+                                    on -> MaterialTheme.colorScheme.primary
+                                    full -> ext.muted.copy(alpha = 0.6f)
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                },
                             )
                         }
                     }
                 }
+                Spacer(Modifier.height(7.dp))
+                Text(
+                    "技能是给模型的额外行为指令，挂太多会互相稀释，建议 $MAX_SKILLS 个以内",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ext.muted,
+                )
             }
 
             Spacer(Modifier.height(22.dp))
