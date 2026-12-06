@@ -101,7 +101,9 @@ class StoreRepo(private val context: Context) {
                     prompt = fresh.prompt,
                     description = fresh.description,
                     triggers = fresh.triggers,
-                    category = fresh.category
+                    category = fresh.category,
+                    // 冲突关系是后加的字段，老数据里是空列表，不同步的话冲突检测对老用户永远不生效
+                    conflictsWith = fresh.conflictsWith
                 ) else cur
             }.toMutableList()
             seed.filter { it.name !in existingNames }.forEach { merged.add(it) }

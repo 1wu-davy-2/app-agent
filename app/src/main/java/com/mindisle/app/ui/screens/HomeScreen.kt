@@ -700,12 +700,20 @@ private fun RolePickerSheet(
                     }
                 }
                 Spacer(Modifier.height(9.dp))
+                // 冲突对只算一次，勾选变化时重算；不冲突时列表为空，下面的提示条自然不占位
+                val conflicts = remember(selectedSkills, root.skills) {
+                    com.mindisle.app.data.Seeds.conflictsIn(selectedSkills, availableSkills)
+                }
+                val conflictedIds = remember(conflicts) {
+                    conflicts.flatMap { listOf(it.first.id, it.second.id) }.toSet()
+                }
                 androidx.compose.foundation.layout.FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {                    availableSkills.forEach { s ->
                         val on = s.id in selectedSkills
                         val full = !on && selectedSkills.size >= MAX_SKILLS
+                        val clash = on && s.id in conflictedIds
                         Box(
                             Modifier
                                 .clip(RoundedCornerShape(9.dp))
@@ -733,9 +741,10 @@ private fun RolePickerSheet(
                                 .padding(horizontal = 11.dp, vertical = 7.dp)
                         ) {
                             Text(
-                                s.name,
+                                if (clash) "${s.name} ⚠" else s.name,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = when {
+                                    clash -> ext.danger
                                     on -> MaterialTheme.colorScheme.primary
                                     full -> ext.muted.copy(alpha = 0.6f)
                                     else -> MaterialTheme.colorScheme.onSurface
@@ -743,6 +752,18 @@ private fun RolePickerSheet(
                             )
                         }
                     }
+                }
+                if (conflicts.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    com.mindisle.app.ui.components.SkillConflictNotice(
+                        conflicts = conflicts,
+                        onKeepOnly = { keepId, dropId ->
+                            // 冲突提示是纯本地状态：这里只改 selectedSkills，
+                            // 真正写库发生在点「开始对话」时，不需要额外落盘
+                            selectedSkills = selectedSkills - dropId
+                            skillsTouched = true
+                        },
+                    )
                 }
                 Spacer(Modifier.height(7.dp))
                 Text(

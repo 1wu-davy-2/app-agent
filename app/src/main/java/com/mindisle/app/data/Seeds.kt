@@ -181,6 +181,73 @@ object Seeds {
         ),
     )
 
+    // ---------------------------------------------------------------- 技能冲突
+
+    /**
+     * 会互相抵消的技能对。
+     *
+     * 只收「同一轮对话里两条指令直接打架」的组合，不收「方向相近、内容重叠」的组合：
+     * 后者只是稀释注意力，前者会让模型两条都只执行一半，用户看到的是答非所问。
+     *
+     * 双向关系由这张表保证——[Skill.conflictsWith] 由 [conflictsOf] 从这张表反推，
+     * 不存在「A 写了 B、B 忘了写 A」的可能。
+     */
+    val skillConflictPairs: List<Pair<String, String>> = listOf(
+        // 深度倾听禁止在对方没说完时给方案，落地行动要求立刻给出第一步的具体动作，时序上互斥
+        "skill_active_listen" to "skill_action_plan",
+        // 情绪急救要停掉所有分析追问、只稳住身体，认知重构的核心恰恰是拆解和追问，同一轮做不了
+        "skill_emotion_first_aid" to "skill_cbt_reframe",
+        // 闲聊接话禁止总结、分析和追问，苏格拉底提问全靠连续追问引导，语气和结构直接相反
+        "skill_small_talk" to "skill_socratic",
+        // 暧昧大师要留白试探、压着频率推进，示好不卑微直接给「我挺喜欢你的」这类直球话术
+        "skill_flirt_master" to "skill_show_liking",
+        // 心动升温要求主动往前推一档，关系降温要求停手等对方主动，方向完全相反
+        "skill_heart_heat" to "skill_relationship_cool",
+    )
+
+    /** 从 [skillConflictPairs] 反推某技能的互斥列表，保证 A→B 与 B→A 同时存在 */
+    fun conflictsOf(skillId: String): List<String> = skillConflictPairs.flatMap { (a, b) ->
+        when (skillId) {
+            a -> listOf(b)
+            b -> listOf(a)
+            else -> emptyList()
+        }
+    }
+
+    private fun conflictKey(a: String, b: String): String = if (a < b) "$a|$b" else "$b|$a"
+
+    /**
+     * 返回 [selected] 内部所有冲突对。
+     *
+     * 每对只出现一次（按 id 排序去重），输出顺序固定为 [skillConflictPairs] 的声明顺序，
+     * 这样同一组选择每次渲染的文案顺序一致，不会闪。
+     * 只要一侧写了 [Skill.conflictsWith] 就算命中，不要求两边都写。
+     */
+    fun conflictsIn(selected: Set<String>, all: List<Skill>): List<Pair<Skill, Skill>> {
+        if (selected.size < 2) return emptyList()
+        val byId = all.associateBy { it.id }
+        val seen = mutableSetOf<String>()
+        val found = ArrayList<Pair<Skill, Skill>>()
+        for (skill in selected.mapNotNull { byId[it] }) {
+            for (otherId in skill.conflictsWith) {
+                if (otherId == skill.id || otherId !in selected) continue
+                if (!seen.add(conflictKey(skill.id, otherId))) continue
+                val other = byId[otherId] ?: continue
+                // 统一按声明方向输出，文案里「A 与 B」的顺序才稳定
+                val declared = skillConflictPairs.firstOrNull { (x, y) ->
+                    (x == skill.id && y == otherId) || (x == otherId && y == skill.id)
+                }
+                found += if (declared != null && declared.first == otherId) other to skill else skill to other
+            }
+        }
+        return found.sortedBy { (a, b) ->
+            val idx = skillConflictPairs.indexOfFirst { (x, y) ->
+                (x == a.id && y == b.id) || (x == b.id && y == a.id)
+            }
+            if (idx < 0) Int.MAX_VALUE else idx
+        }
+    }
+
     val skills: List<Skill> = listOf(
         Skill(
             id = "skill_active_listen",
@@ -198,6 +265,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 0,
+            conflictsWith = conflictsOf("skill_active_listen"),
         ),
         Skill(
             id = "skill_cbt_reframe",
@@ -215,6 +283,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 1,
+            conflictsWith = conflictsOf("skill_cbt_reframe"),
         ),
         Skill(
             id = "skill_boundary",
@@ -274,6 +343,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 3,
+            conflictsWith = conflictsOf("skill_socratic"),
         ),
         Skill(
             id = "skill_action_plan",
@@ -291,6 +361,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 4,
+            conflictsWith = conflictsOf("skill_action_plan"),
         ),
         Skill(
             id = "skill_story",
@@ -360,6 +431,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 8,
+            conflictsWith = conflictsOf("skill_emotion_first_aid"),
         ),
         Skill(
             id = "skill_receive_compliment",
@@ -398,6 +470,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 10,
+            conflictsWith = conflictsOf("skill_small_talk"),
         ),
         Skill(
             id = "skill_apology",
@@ -509,6 +582,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 16,
+            conflictsWith = conflictsOf("skill_flirt_master"),
         ),
         Skill(
             id = "skill_heart_heat",
@@ -530,6 +604,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 17,
+            conflictsWith = conflictsOf("skill_heart_heat"),
         ),
         Skill(
             id = "skill_relationship_cool",
@@ -548,6 +623,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 18,
+            conflictsWith = conflictsOf("skill_relationship_cool"),
         ),
         Skill(
             id = "skill_date_plan",
@@ -610,6 +686,7 @@ object Seeds {
             """.trimIndent(),
             builtIn = true,
             order = 21,
+            conflictsWith = conflictsOf("skill_show_liking"),
         ),
         Skill(
             id = "skill_jealousy",

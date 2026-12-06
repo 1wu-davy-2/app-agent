@@ -1913,6 +1913,13 @@ private fun ConversationSettingsSheet(
                 }
             }
             Spacer(Modifier.height(8.dp))
+            // 冲突检测是纯 UI 层：只读 activeSkillIds，不额外写库
+            val conflicts = remember(activeSkillIds, allSkills) {
+                com.mindisle.app.data.Seeds.conflictsIn(activeSkillIds, allSkills)
+            }
+            val conflictedIds = remember(conflicts) {
+                conflicts.flatMap { listOf(it.first.id, it.second.id) }.toSet()
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 // 已挂载的排前面，避免它们在 25 条里被滚到看不见的位置
                 val ordered = remember(allSkills, activeSkillIds) {
@@ -1921,6 +1928,7 @@ private fun ConversationSettingsSheet(
                 ordered.forEach { s ->
                     val on = s.id in activeSkillIds
                     val full = !on && activeSkillIds.size >= MAX_SKILLS
+                    val clash = on && s.id in conflictedIds
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -1939,9 +1947,10 @@ private fun ConversationSettingsSheet(
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    s.name,
+                                    if (clash) "${s.name} ⚠" else s.name,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = when {
+                                        clash -> ext.danger
                                         on -> MaterialTheme.colorScheme.primary
                                         full -> ext.muted.copy(alpha = 0.6f)
                                         else -> MaterialTheme.colorScheme.onSurface
@@ -1986,6 +1995,17 @@ private fun ConversationSettingsSheet(
                         }
                     }
                 }
+            }
+
+            if (conflicts.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                com.mindisle.app.ui.components.SkillConflictNotice(
+                    conflicts = conflicts,
+                    onKeepOnly = { _, dropId ->
+                        // 走既有回调写库，不新增写入路径
+                        onToggleSkill(dropId)
+                    },
+                )
             }
 
             Spacer(Modifier.height(16.dp))

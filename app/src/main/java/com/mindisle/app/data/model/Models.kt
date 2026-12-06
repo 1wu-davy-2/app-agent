@@ -69,6 +69,14 @@ data class Skill(
     val enabled: Boolean = true,
     val builtIn: Boolean = false,
     val order: Int = 0,
+    /**
+     * 与本技能行为指令互斥的技能 id。
+     *
+     * 双向关系由 [com.mindisle.app.data.Seeds] 保证，读取时任一侧命中即可。
+     * 老数据反序列化拿不到这个字段（默认空列表），
+     * 所以必须靠 StoreRepo.ensureSkills 在启动时同步，否则冲突检测对老用户失效。
+     */
+    val conflictsWith: List<String> = emptyList(),
 )
 
 @Serializable
