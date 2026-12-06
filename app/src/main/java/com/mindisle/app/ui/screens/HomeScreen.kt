@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PushPin
@@ -95,6 +96,12 @@ fun HomeScreen(
     var pendingDelete by remember { mutableStateOf<ConversationEntity?>(null) }
     var pendingRename by remember { mutableStateOf<ConversationEntity?>(null) }
     var renameText by remember { mutableStateOf("") }
+    // 待删会话的分支数量。异步查库，先按 0 显示，查到再更新文案。
+    var pendingDeleteBranches by remember { mutableStateOf(0) }
+    LaunchedEffect(pendingDelete?.id) {
+        val c = pendingDelete
+        pendingDeleteBranches = if (c == null) 0 else vm.branchCountOf(c.id)
+    }
 
     val filtered = remember(convs, query) {
         if (query.isBlank()) convs
@@ -263,7 +270,18 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("删除这段对话？") },
-            text = { Text("「${c.title}」及其 ${c.messageCount} 条消息将被永久删除。") },
+            text = {
+                // 分支不级联删除：用户删父会话往往正是想清掉原始版本、保留分支，
+                // 所以这里只提示「会失去来源」，不做任何连带操作。
+                Text(
+                    buildString {
+                        append("「${c.title}」及其 ${c.messageCount} 条消息将被永久删除。")
+                        if (pendingDeleteBranches > 0) {
+                            append("\n\n该会话有 ${pendingDeleteBranches} 个分支，删除后分支会保留但失去来源。")
+                        }
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     vm.deleteConversation(c.id)
@@ -365,6 +383,16 @@ private fun ConversationRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                // 分支标记：用图标而不是 emoji，避免标题里堆一串符号。
+                // 放在标题后面、时间前面，扫列表时能看出哪些是派生出来的会话。
+                if (c.parentConvId.isNotBlank()) {
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        Icons.AutoMirrored.Rounded.CallSplit, "分支",
+                        tint = ext.muted,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
                 Spacer(Modifier.width(8.dp))
                 Text(
                     relativeTime(c.updatedAt),

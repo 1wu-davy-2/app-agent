@@ -51,6 +51,14 @@ interface ConversationDao {
 
     @Query("UPDATE conversations SET archived = :archived WHERE id = :id")
     suspend fun setArchived(id: String, archived: Boolean)
+
+    /** 某个会话派生出的分支数量，删除确认框里要提示「有 N 个分支」 */
+    @Query("SELECT COUNT(*) FROM conversations WHERE parentConvId = :parentId")
+    suspend fun countBranches(parentId: String): Int
+
+    /** 取同父会话下已有的分支标题，用于给新分支算序号、避免重名 */
+    @Query("SELECT title FROM conversations WHERE parentConvId = :parentId")
+    suspend fun branchTitles(parentId: String): List<String>
 }
 
 @Dao
@@ -83,6 +91,15 @@ interface MessageDao {
     /** 按 imageWorkId 反查消息，用于清理残留的「正在画…」占位 */
     @Query("SELECT * FROM messages WHERE imageWorkId = :workId")
     suspend fun listByImageWorkId(workId: String): List<MessageEntity>
+
+    /**
+     * 统计除 [excludeConvId] 之外还有多少条消息引用这张图。
+     *
+     * 分叉会复制消息但共用同一个 imageWorkId，所以删会话时不能无脑删图文件——
+     * 必须确认没有别的会话（含分支）还在引用它，否则会把分支里的图删成「图片已删除」。
+     */
+    @Query("SELECT COUNT(*) FROM messages WHERE imageWorkId = :workId AND conversationId != :excludeConvId")
+    suspend fun countByImageWorkIdExcluding(workId: String, excludeConvId: String): Int
 }
 
 @Database(
@@ -94,7 +111,7 @@ interface MessageDao {
         PendingBackupEntity::class,
         MemoryEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -278,6 +295,26 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v10 → v11：conversations 增加 parentConvId / forkFromMsgId（对话分支）。
+         *
+         * ALTER TABLE ADD COLUMN 加 NOT NULL 列必须带 DEFAULT，否则 SQLite 直接报错；
+         * 而 Room 启动时会拿实体生成的建表语句与库里实际结构逐字比对，
+         * 两边 DEFAULT 不一致同样判定为 schema 不匹配，触发
+         * fallbackToDestructiveMigration 重建库——用户所有对话全丢。
+         * 所以实体上必须写 @ColumnInfo(defaultValue = "''")，与这里的 DEFAULT '' 严格对应。
+         */
+        private val MIGRATION_10_11 = object : androidx.room.migration.Migration(10, 11) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `conversations` ADD COLUMN `parentConvId` TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    "ALTER TABLE `conversations` ADD COLUMN `forkFromMsgId` TEXT NOT NULL DEFAULT ''"
+                )
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -285,11 +322,12 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    // 提供 v1→…→v10 全链路，Room 会自动串联老库升级，不丢数据
+                    // 提供 v1→…→v11 全链路，Room 会自动串联老库升级，不丢数据
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
                         MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
                         MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10,
+                        MIGRATION_10_11,
                     )
                     // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()

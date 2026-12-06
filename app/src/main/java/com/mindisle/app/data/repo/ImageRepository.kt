@@ -168,6 +168,16 @@ class ImageRepository(
      * 所以通过 messages 表反查：找出该会话里所有 imageWorkId 非空的消息，
      * 再按 id 删作品。这样聊天内生成的图会随会话一起清掉，
      * 而生图页里独立生成、未被发进对话的图不受影响。
+     *
+     * ## 为什么要再查一次引用计数
+     *
+     * 「从这条分叉」会复制消息，但**图片文件不复制**——新分支的消息指向
+     * 同一个 imageWorkId，否则每分叉一次就多几十 MB 磁盘。既然共享，
+     * 删除父会话时若无脑删文件，分支里的图就变成「图片已删除」。
+     * 所以只有在「除了这个会话之外再没有别的消息引用它」时才真正删。
+     *
+     * 注意调用顺序：本方法必须在 messages 落库删除**之前**调用
+     * （AppViewModel 里就是这么排的），否则计数恒为 0，等于没判断。
      */
     suspend fun deleteWorksOfConversation(convId: String): Int {
         val workIds = runCatching {
@@ -179,6 +189,11 @@ class ImageRepository(
 
         var n = 0
         workIds.forEach { wid ->
+            val stillUsed = runCatching {
+                db.messageDao().countByImageWorkIdExcluding(wid, convId)
+            }.getOrDefault(0)
+            // 还有别的会话（分支）在用这张图，只解除本会话的引用，文件留着
+            if (stillUsed > 0) return@forEach
             runCatching { deleteWork(wid) }.onSuccess { n++ }
         }
         return n

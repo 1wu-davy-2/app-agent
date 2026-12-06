@@ -1,6 +1,7 @@
 package com.mindisle.app.data.repo
 
 import android.content.Context
+import androidx.room.withTransaction
 import com.mindisle.app.data.db.AppDatabase
 import com.mindisle.app.data.db.ConversationEntity
 import com.mindisle.app.data.db.MemoryEntity
@@ -112,9 +113,115 @@ class ChatRepository(
         convDao.delete(id)
     }
 
+    /**
+     * 从 [convId] 分叉出新会话，保留分叉点之前的全部历史，之后两条线独立发展。
+     *
+     * @param fromMsgId 分叉点。空串 = 整段复制；非空 = 只复制到这条消息（含）为止。
+     * @return 新会话 id；父会话不存在或分叉点消息不属于该会话时返回 null
+     *
+     * ## 为什么每条消息都要重新生成 id
+     *
+     * `MessageDao.upsert` 是 `OnConflictStrategy.REPLACE`，也就是 SQLite 的
+     * `INSERT OR REPLACE`：主键冲突时会**先删掉旧行再插入新行**。
+     * 如果复制时沿用父会话的 message id，新会话的插入会直接抹掉父会话里
+     * 那一条消息——用户看到的现象是「分叉完父会话少了半截历史」，
+     * 而且是不可恢复的静默数据损坏。所以 id 必须全部重新生成。
+     *
+     * ## 为什么整段操作要放在一个事务里
+     *
+     * 复制 100 条消息中途失败（比如磁盘满），若不包事务会留下一个
+     * 「标题是分支、消息只有一半」的残废会话，用户很难判断该不该删。
+     */
+    suspend fun forkConversation(convId: String, fromMsgId: String): String? {
+        val parent = convDao.byId(convId) ?: return null
+        val history = msgDao.listByConversation(convId)
+
+        // 按 id 定位分叉点，比比较 createdAt 可靠：导入的消息可能撞同一毫秒
+        val endIndex = if (fromMsgId.isBlank()) {
+            history.lastIndex
+        } else {
+            history.indexOfFirst { it.id == fromMsgId }
+        }
+        // 分叉点找不到（消息已被删）时不做「整段复制」的降级，
+        // 否则用户以为只保留到这条，实际拿到全部历史
+        if (fromMsgId.isNotBlank() && endIndex < 0) return null
+        val copied = if (endIndex < 0) emptyList() else history.subList(0, endIndex + 1)
+            .filter { m ->
+                // 「正在画…」占位不进新分支：它只是一次未完成生图的残骸，
+                // 复制过去会在新会话里永远转圈。
+                m.imageWorkId != MessageEntity.PAINTING_PLACEHOLDER &&
+                    // 纯失败消息（内容为空）也跳过：failed 标记下面会被重置，
+                    // 留着就成了一条空气泡。
+                    !(m.failed && m.content.isBlank())
+            }
+
+        val now = System.currentTimeMillis()
+        val newId = UUID.randomUUID().toString()
+
+        val msgs = copied.map { m ->
+            m.copy(
+                // 必须换 id，见上面的说明
+                id = UUID.randomUUID().toString(),
+                conversationId = newId,
+                // 失败态不带进新分支：新分支里出现一条「生成失败」的红字，
+                // 用户会以为是这次分叉弄坏的
+                failed = false,
+                errorMessage = "",
+                // imageWorkId 原样保留，指向同一张图，不复制文件（见 deleteWorksOfConversation）
+            )
+        }
+
+        db.withTransaction {
+            // 标题在事务里算：同一父会话连点两次分叉时，两次的「已有分支」查询
+            // 不会都读到空集，避免出现两个「· 分支」
+            val conv = parent.copy(
+                id = newId,
+                title = branchTitle(parent),
+                // 分支不继承置顶/归档：用户从父会话分出来是想继续聊，
+                // 直接继承会让分支突然插到列表顶部，或落进归档里找不到
+                pinned = false,
+                archived = false,
+                createdAt = now,
+                updatedAt = now,
+                messageCount = msgs.size,
+                lastPreview = msgs.lastOrNull()?.content?.replace("\n", " ")?.take(80).orEmpty(),
+                parentConvId = parent.id,
+                forkFromMsgId = fromMsgId,
+            )
+            convDao.upsert(conv)
+            if (msgs.isNotEmpty()) msgDao.upsertAll(msgs)
+        }
+        return newId
+    }
+
+    /**
+     * 生成分支标题：父标题 · 分支 / 父标题 · 分支 N。
+     *
+     * 标题在列表里只显示一行，太长了会被截断，所以先按 24 字上限给后缀留位置。
+     * 同一个父会话下的分支要能一眼区分，所以同父分支已有标题时递增序号。
+     */
+    private suspend fun branchTitle(parent: ConversationEntity): String {
+        val siblings = convDao.branchTitles(parent.id).toSet()
+        var n = 1
+        var candidate: String
+        while (true) {
+            val suffix = if (n == 1) " · 分支" else " · 分支 $n"
+            val base = parent.title
+                .take((MAX_TITLE_CHARS - suffix.length).coerceAtLeast(4))
+                .trimEnd()
+            candidate = base + suffix
+            if (candidate !in siblings) break
+            n++
+        }
+        return candidate
+    }
+
     suspend fun setPinned(id: String, pinned: Boolean) = convDao.setPinned(id, pinned)
 
     suspend fun setArchived(id: String, archived: Boolean) = convDao.setArchived(id, archived)
+
+    /** 这个会话派生出的分支数量（删除确认框里提示用） */
+    suspend fun branchCount(convId: String): Int = convDao.countBranches(convId)
 
     suspend fun renameConversation(id: String, title: String) {
         val conv = convDao.byId(id) ?: return
@@ -357,6 +464,12 @@ class ChatRepository(
 
         /** 记忆段落总字符上限，防止长记忆挤爆上下文 */
         const val MAX_MEMORY_CHARS = 2000
+
+        /**
+         * 会话标题长度上限。与 addMessage 里自动起标题的 take(24) 对齐，
+         * 分叉标题也要守住这个长度，否则列表里会被省略号截掉后半截。
+         */
+        const val MAX_TITLE_CHARS = 24
     }
 
     /** 从最新往回累加，超出预算则丢弃更早的消息（保留首条 system 语义已在 system 中） */

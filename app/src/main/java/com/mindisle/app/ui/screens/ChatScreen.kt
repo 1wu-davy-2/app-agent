@@ -47,6 +47,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -135,6 +136,8 @@ fun ChatScreen(
     convId: String,
     onBack: () -> Unit,
     onOpenSettings: () -> Unit,
+    /** 分叉出新会话后跳到它。由 RootScreen 传入，本页不做导航 */
+    onOpenChat: (String) -> Unit = {},
 ) {
     val ext = LocalExtendedColors.current
     val root by vm.root.collectAsStateWithLifecycle()
@@ -222,6 +225,20 @@ fun ChatScreen(
     var showQuestionNav by remember { mutableStateOf(false) }
     // 输入框里待发送文档的预览
     var previewPendingDoc by remember { mutableStateOf(false) }
+    // 分叉确认：整段复制时 forkFromMsgId 为空串，单条分叉时为该消息 id。
+    // 用同一个 state 承载两种入口，避免两套几乎一样的对话框。
+    var forkFromMsgId by remember { mutableStateOf<String?>(null) }
+    // 分叉确认框里的「保留 N 条」——按实际会被复制的条数算（排除占位与空失败消息），
+    // 否则对话框说 10 条、进新会话只有 8 条，用户会怀疑丢消息
+    val forkKeepCount = remember(forkFromMsgId, messages) {
+        val id = forkFromMsgId
+        val end = if (id.isNullOrBlank()) messages.lastIndex
+        else messages.indexOfFirst { it.id == id }
+        if (end < 0) 0 else messages.subList(0, end + 1).count {
+            it.imageWorkId != MessageEntity.PAINTING_PLACEHOLDER &&
+                !(it.failed && it.content.isBlank())
+        }
+    }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -244,10 +261,12 @@ fun ChatScreen(
 
     // 返回键优先级：先关闭本页弹层（Sheet / Dialog / Menu），再由 RootScreen 退栈
     val overlayOpen = showSettingsSheet || showTitleMenu || editTarget != null || deleteTarget != null ||
-        showModelPicker || showImportSheet || showAttachMenu || openMenuId != null || showQuestionNav
+        showModelPicker || showImportSheet || showAttachMenu || openMenuId != null || showQuestionNav ||
+        forkFromMsgId != null
     val backConsumed = LocalBackConsumed.current
     BackHandler(enabled = overlayOpen) {
         when {
+            forkFromMsgId != null -> forkFromMsgId = null
             showQuestionNav -> showQuestionNav = false
             showAttachMenu -> showAttachMenu = false
             showTitleMenu -> showTitleMenu = false
@@ -441,6 +460,18 @@ fun ChatScreen(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    // 分支标记：让用户一眼知道这条线是从别处复制出来的，
+                    // 改它不会影响原来的会话。放标题下方的小字里，不抢标题空间。
+                    if (conv?.parentConvId?.isNotBlank() == true) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.CallSplit, null,
+                            tint = ext.muted,
+                            modifier = Modifier.size(11.dp),
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text("分支", fontSize = 11.5.sp, color = ext.muted)
+                        Text(" · ", fontSize = 11.5.sp, color = ext.muted)
+                    }
                     Text(
                         "${conv?.roleEmoji ?: ""} ${conv?.roleName ?: ""}",
                         fontSize = 11.5.sp,
@@ -554,6 +585,13 @@ fun ChatScreen(
                         },
                         onEdit = { editTarget = m; editText = m.content },
                         onDelete = { deleteTarget = m },
+                        // 只有真实的对话消息才能当分叉点：system 与「正在画…」占位没有意义。
+                        // 正在流式的那条也不行——复制到的只是半句话，
+                        // 而且新会话会把「生成到一半」的状态固化下来。
+                        canFork = streamingId != m.id &&
+                            (m.role == "user" || m.role == "assistant") &&
+                            m.imageWorkId != MessageEntity.PAINTING_PLACEHOLDER,
+                        onFork = { forkFromMsgId = m.id },
                         menuExpanded = openMenuId == m.id,
                         onMenuChange = { open -> openMenuId = if (open) m.id else null },
                     )
@@ -961,6 +999,13 @@ fun ChatScreen(
                 TitleMenuItem(Icons.Rounded.Description, "导入文档内容") {
                     showTitleMenu = false; showImportSheet = true
                 }
+                // 整会话级别的分叉：空串表示整段复制。
+                // 消息数为 0 时没有意义，直接不显示。
+                if (messages.isNotEmpty()) {
+                    TitleMenuItem(Icons.AutoMirrored.Rounded.CallSplit, "复制为新会话") {
+                        showTitleMenu = false; forkFromMsgId = ""
+                    }
+                }
                 TitleMenuItem(Icons.Rounded.Download, "导出为 Markdown 文件") {
                     showTitleMenu = false
                     val text = exportMarkdown(conv, messages)
@@ -1076,6 +1121,36 @@ fun ChatScreen(
                 }) { Text("删除", color = ext.danger) }
             },
             dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        )
+    }
+
+    // ---------------------------------------------------------- 分叉确认
+    // 两个入口共用一个对话框：标题和文案按「整段 / 到某条为止」分叉。
+    // 说明里必须写清「之后两边独立」，否则用户会担心改一边会不会影响另一边。
+    forkFromMsgId?.let { fromId ->
+        val whole = fromId.isBlank()
+        val count = forkKeepCount.coerceAtLeast(0)
+        AlertDialog(
+            onDismissRequest = { forkFromMsgId = null },
+            title = { Text(if (whole) "复制为新会话？" else "从这条分叉？") },
+            text = {
+                Text(
+                    if (whole) {
+                        "会创建一个包含当前全部 $count 条消息的新会话，之后两边独立发展。"
+                    } else {
+                        "会保留到这条为止的 $count 条消息，之后在新会话里继续，两边独立发展。"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = fromId
+                    forkFromMsgId = null
+                    vm.forkConversation(convId, id) { newId -> onOpenChat(newId) }
+                }) { Text("创建") }
+            },
+            dismissButton = { TextButton(onClick = { forkFromMsgId = null }) { Text("取消") } },
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         )
     }
@@ -1309,6 +1384,9 @@ private fun MessageBubble(
     onRegenerate: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    /** 是否提供「从这条分叉」 */
+    canFork: Boolean,
+    onFork: () -> Unit,
     menuExpanded: Boolean,
     onMenuChange: (Boolean) -> Unit,
 ) {
@@ -1669,6 +1747,16 @@ private fun MessageBubble(
                     text = { Text("重新生成") },
                     leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(17.dp)) },
                     onClick = { onMenuChange(false); onRegenerate() },
+                )
+            }
+            // 从这条分叉：保留到这条为止的历史，之后在新会话里继续。
+            // 生图占位消息（还在画）不提供——分叉时它既没有内容也没有结果，
+            // 复制过去只会是一条永远转圈的占位。
+            if (canFork) {
+                DropdownMenuItem(
+                    text = { Text("从这条分叉") },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.CallSplit, null, Modifier.size(17.dp)) },
+                    onClick = { onMenuChange(false); onFork() },
                 )
             }
             DropdownMenuItem(

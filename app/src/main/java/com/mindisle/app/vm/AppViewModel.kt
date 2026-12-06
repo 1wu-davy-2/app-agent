@@ -451,6 +451,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         repo.renameConversation(id, title)
     }
 
+    /**
+     * 从 [convId] 分叉出新会话并回调新 id（UI 据此跳转）。
+     *
+     * 失败时给明确提示而不是静默——用户点完「复制为新会话」什么都没发生，
+     * 会以为是按钮坏了。
+     */
+    fun forkConversation(convId: String, fromMsgId: String, onCreated: (String) -> Unit) =
+        viewModelScope.launch {
+            val newId = runCatching { repo.forkConversation(convId, fromMsgId) }.getOrNull()
+            if (newId == null) {
+                showError("分叉失败，原消息可能已被删除")
+                return@launch
+            }
+            // 备份不在这里特判：分支的后续消息会照常走 addMessage → 增量备份，
+            // 复制出来的历史交给启动时的 scanAndSync 兜底（与导入会话的处理一致）
+            onCreated(newId)
+            showToast("已创建分支，之后两边独立")
+        }
+
+    /** 删除确认框用：这个会话派生出了几个分支 */
+    suspend fun branchCountOf(convId: String): Int =
+        runCatching { repo.branchCount(convId) }.getOrDefault(0)
+
     fun setPinned(id: String, pinned: Boolean) = viewModelScope.launch { repo.setPinned(id, pinned) }
 
     fun setArchived(id: String, archived: Boolean) = viewModelScope.launch { repo.setArchived(id, archived) }

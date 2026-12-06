@@ -1,5 +1,6 @@
 package com.mindisle.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -22,6 +23,22 @@ data class ConversationEntity(
     val updatedAt: Long,
     val messageCount: Int = 0,
     val lastPreview: String = "",
+    /**
+     * 分叉来源会话 id。空串表示这是原始会话。
+     * 用于在列表和聊天页显示「分支」标记，以及日后做分支树。
+     *
+     * 必须显式声明 defaultValue：ALTER TABLE ADD COLUMN 加 NOT NULL 列时
+     * SQLite 要求带 DEFAULT，且 Room 校验建表语句是逐字比对，
+     * 少一个 DEFAULT '' 就会走 fallbackToDestructiveMigration 重建库——数据全丢。
+     */
+    @ColumnInfo(defaultValue = "''")
+    val parentConvId: String = "",
+    /**
+     * 分叉点：从父会话的哪条消息之后开始。
+     * 空串表示从会话开头复制（整段复制）；非空时只复制该消息及其之前的历史。
+     */
+    @ColumnInfo(defaultValue = "''")
+    val forkFromMsgId: String = "",
 )
 
 @Entity(

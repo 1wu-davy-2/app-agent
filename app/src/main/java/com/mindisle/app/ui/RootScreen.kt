@@ -231,6 +231,9 @@ fun RootScreen(vm: AppViewModel) {
                     convId = screen.convId,
                     onBack = { pop() },
                     onOpenSettings = { push(Screen.Providers) },
+                    // 分叉后要跳到新会话：把新会话压栈，返回键能退回父会话，
+                    // 用户对比两条线时不用重新从列表找
+                    onOpenChat = { push(Screen.Chat(it)) },
                 )
                 is Screen.Providers -> ProvidersScreen(
                     vm = vm,
