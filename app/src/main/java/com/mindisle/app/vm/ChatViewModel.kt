@@ -28,6 +28,11 @@ class ChatViewModel(
     /** 当前模型是否可注入生图工具（需支持多模态 + 已配置生图 Key） */
     private val imageToolAvailable: Boolean = false,
     /**
+     * 记忆仓库。模型调 remember_fact 时写这里。
+     * 可为 null（比如单元测试或未注入），调用点都用 `?.` 保护。
+     */
+    private val memoryRepo: com.mindisle.app.data.repo.MemoryRepository? = null,
+    /**
      * OSS 备份编排器。可为 null（未配置/未开启备份），
      * 所有调用点都用 `?.` 安全调用，备份失败绝不影响主流程。
      */
@@ -262,8 +267,14 @@ class ChatViewModel(
             // 并把「这个模型不支持工具」记到内存，下次直接不注入，省掉 4 次重试。
             val modelKey = "${req.baseUrl}|${req.model}"
             var format = req.toolFormat
+            // 记住起始档：fallback 只在「起点没关思考」时才有意义，
+            // 且只允许用一次（它回到 FULL，而 FULL.next() 又指向 THINKING_AUTO，
+            // 不加守卫会在两条链之间来回跑）。
+            val startFormat = req.toolFormat
+            var usedFallback = false
             var attempt = if (modelKey in toolUnsupportedModels) {
-                req.copy(enableImageTool = false)
+                // 已知不支持 tools：两个工具都不声明，省得再白试
+                req.copy(enableImageTool = false, enableMemoryTool = false)
             } else req
             var gaveUpTools = false
             while (true) {
@@ -299,7 +310,7 @@ class ChatViewModel(
                             failed = true
                             failMsg = ev.message
                             // 判断是不是 tools 格式被拒
-                            if (attempt.enableImageTool &&
+                            if (attempt.anyToolEnabled &&
                                 com.mindisle.app.data.remote.ChatTools.isToolFormatError(ev.message)
                             ) {
                                 toolFormatRejected = true
@@ -309,7 +320,20 @@ class ChatViewModel(
                     }
                 }
 
-                val next = if (toolFormatRejected) format.next() else null
+                val next = if (toolFormatRejected) {
+                    // 先按常规链降级；链走完了还有一次「关掉思考」的兜底。
+                    // 记忆工具默认从 THINKING_AUTO 起步（保住思考模式），
+                    // 那条链里没有任何一档会关思考，而有些网关恰恰是
+                    // 「带 tools + 开思考」就 400。这时靠 fallback() 再试一次，
+                    // 避免直接把记忆功能判死。
+                    //
+                    // usedFallback 之后一律终止：兜底档就是最后一次尝试，
+                    // 再往下走会从 FULL 绕回 THINKING_AUTO，把整条链重跑一遍。
+                    when {
+                        usedFallback -> null
+                        else -> format.next() ?: format.fallback(startFormat)?.also { usedFallback = true }
+                    }
+                } else null
                 if (next != null) {
                     // 还有更保守的档位可试
                     format = next
@@ -323,7 +347,7 @@ class ChatViewModel(
                 if (toolFormatRejected && failed) {
                     gaveUpTools = true
                     toolUnsupportedModels.add(modelKey)
-                    attempt = attempt.copy(enableImageTool = false)
+                    attempt = attempt.copy(enableImageTool = false, enableMemoryTool = false)
                     sb.clear(); rb.clear(); failed = false; failMsg = ""
                     repo.stream(attempt).collect { ev ->
                         when (ev) {
@@ -345,14 +369,48 @@ class ChatViewModel(
 
             // 工具被网关拒绝：说明这次没能画图，但对话本身继续
             if (gaveUpTools) {
+                // 只有声明了生图工具才提「画图」——纯记忆模式下说这句会让用户莫名其妙
                 appendToolNotice(
-                    "这次没能画图：当前中转不接受工具调用格式（模型本身是支持的，是中转网关的兼容问题）。" +
-                        "可以在「生成」页手动生成。"
+                    if (req.enableImageTool) {
+                        "这次没能画图：当前中转不接受工具调用格式（模型本身是支持的，是中转网关的兼容问题）。" +
+                            "可以在「生成」页手动生成。"
+                    } else {
+                        "当前中转不接受工具调用格式，这一轮没能自动记录记忆。" +
+                            "记忆功能本身不受影响，可以在设置里手动添加。"
+                    }
                 )
             }
 
             if (sb.isNotEmpty() || rb.isNotEmpty()) {
                 updateLocal(placeholder.copy(content = sb.toString(), reasoning = rb.toString()))
+            }
+
+            // ---------------------------------------------------- 记忆工具
+            // 放在生图之前：记忆是同步轻量写入，且必须在本轮结束前完成。
+            // 关键区别（和生图工具比）：
+            // 1. 不插占位气泡、不追加任何消息——用户不该看到「AI 偷偷记了东西」；
+            // 2. 不触发第二轮请求——它不产生需要模型回应的结果。
+            //    如果像生图那样回填 tool_result 再请求一次，等于每记一条记忆
+            //    都多花一次 API 费用，且模型可能借此再说一段废话。
+            var memoryToolCalled = false
+            if (!failed && pendingTools.isNotEmpty()) {
+                pendingTools
+                    .filter { it.name == com.mindisle.app.data.remote.ChatTools.TOOL_REMEMBER_FACT }
+                    .forEach { call ->
+                        memoryToolCalled = true
+                        val content = call.memoryContent()
+                        if (content != null) {
+                            // 静默写入，失败也不打扰用户——记不住事不该是错误提示
+                            runCatching {
+                                memoryRepo?.remember(
+                                    category = call.memoryCategory(),
+                                    content = content,
+                                    sourceConvId = convId,
+                                    auto = true,
+                                )
+                            }
+                        }
+                    }
             }
 
             // ---------------------------------------------------- 工具执行
@@ -432,8 +490,10 @@ class ChatViewModel(
                             ChatTurn(role = "assistant", content = sb.toString()),
                             ChatTurn(role = "user", content = "（工具执行结果）$toolResultText"),
                         ),
-                        // 第二轮不再注入工具，避免它反复画
+                        // 第二轮不再注入任何工具：既避免它反复画，
+                        // 也让请求回到「无 tools」形态（不需要回传 reasoning_content）
                         enableImageTool = false,
+                        enableMemoryTool = false,
                     )
                     val followSb = StringBuilder()
                     val followRb = StringBuilder()
@@ -484,6 +544,20 @@ class ChatViewModel(
                 failed = failed,
                 errorMessage = if (failed) failMsg else "",
             )
+
+            // 模型只调了记忆工具、一句话没说（常见于纯陈述句「我养了只猫叫团子」）。
+            // 此时若照常落库会留下一条空气泡，用户看到的是「AI 卡住了」。
+            // 直接丢弃这条空消息：记忆已经静默写进去了，界面上不出现任何痕迹。
+            // 注意必须同时从 _messages 里移除，否则 DB Flow 没变化、占位会一直留在列表里。
+            if (!failed && memoryToolCalled && finalMsg.content.isBlank()) {
+                localStreaming = null
+                _messages.value = _messages.value.filterNot { it.id == assistantId }
+                _streamingId.value = null
+                _streaming.value = false
+                streamStartedAt = 0L
+                return@launch
+            }
+
             finishStream(assistantId, finalMsg, failed && finalMsg.content.isBlank(), failMsg, durationMs = elapsedSinceStart())
         }
     }

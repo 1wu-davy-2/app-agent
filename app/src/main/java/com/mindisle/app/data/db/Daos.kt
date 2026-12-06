@@ -92,8 +92,9 @@ interface MessageDao {
         ImageWorkEntity::class,
         ImageTaskEntity::class,
         PendingBackupEntity::class,
+        MemoryEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -102,6 +103,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun imageWorkDao(): ImageWorkDao
     abstract fun imageTaskDao(): ImageTaskDao
     abstract fun pendingBackupDao(): PendingBackupDao
+    abstract fun memoryDao(): MemoryDao
 
     companion object {
         @Volatile private var INSTANCE: AppDatabase? = null
@@ -244,6 +246,38 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v9 → v10：新增 memories 表（跨会话的长期记忆 / 用户画像）。
+         *
+         * 建表语句必须与 [MemoryEntity] 完全对应：字段顺序、类型、NOT NULL
+         * 一个都不能差，否则 Room 启动校验失败，fallbackToDestructiveMigration
+         * 会直接重建库——用户所有对话全丢。这个坑本项目踩过一次。
+         *
+         * 这里是新增表而不是 ALTER，所以不需要 DEFAULT；但字段顺序仍按
+         * 实体声明顺序写，方便肉眼比对。
+         */
+        private val MIGRATION_9_10 = object : androidx.room.migration.Migration(9, 10) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `memories` (
+                        `id` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `sourceConvId` TEXT NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `auto` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_category` ON `memories` (`category`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_updatedAt` ON `memories` (`updatedAt`)")
+            }
+        }
+
         fun get(context: android.content.Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: androidx.room.Room.databaseBuilder(
@@ -251,11 +285,11 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindisle.db"
                 )
-                    // 提供 v1→…→v9 全链路，Room 会自动串联老库升级，不丢数据
+                    // 提供 v1→…→v10 全链路，Room 会自动串联老库升级，不丢数据
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
                         MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
-                        MIGRATION_7_8, MIGRATION_8_9,
+                        MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10,
                     )
                     // 无可用迁移路径时才兜底重建
                     .fallbackToDestructiveMigration()

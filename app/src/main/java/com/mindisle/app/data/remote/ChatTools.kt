@@ -15,13 +15,18 @@ import kotlinx.serialization.json.putJsonObject
 /**
  * 聊天模型可调用的工具声明与解析。
  *
- * 目前只暴露一个工具：[TOOL_GENERATE_IMAGE]。
- * 提示词由 AI 自己组织（它可以先用自身的联网/搜索能力查资料），
- * App 只负责「拿到 prompt → 生图 → 把结果回填」。
+ * 目前暴露两个工具：
+ * - [TOOL_GENERATE_IMAGE]：生图（执行完要回填结果再请求一轮，让模型说话）
+ * - [TOOL_REMEMBER_FACT]：记住关于用户的事（静默落库，不产生需要模型回应的结果）
+ *
+ * 两者共用同一套 [Format] 降级机制——网关对 tools 结构的要求是按请求整体校验的，
+ * 与具体有几个工具无关，所以没必要各写一份。
  */
 object ChatTools {
 
     const val TOOL_GENERATE_IMAGE = "generate_image"
+
+    const val TOOL_REMEMBER_FACT = "remember_fact"
 
     /** 单次生图费用（USD），用于额度预检 */
     const val COST_PER_IMAGE_USD = 0.08
@@ -40,6 +45,26 @@ object ChatTools {
 - 每轮对话最多调用一次，不要连续调用。
 - 生成约需 30 秒，调用后请等待结果，不要重复发起。
 - 生成结果会作为独立的一条图片消息展示给用户。
+    """.trimIndent()
+
+    /** 给模型看的记忆工具描述 */
+    private val REMEMBER_DESCRIPTION = """
+当对话里出现值得长期记住的、关于用户本人的事实时调用这个工具，例如：
+- 用户的近况：正在备考/换工作/搬家/生病恢复中
+- 重要的人：家人、伴侣、朋友的称呼与关系
+- 稳定的偏好：饮食、作息、称呼习惯、讨厌的话题
+- 基本情况：年龄、职业、所在城市（用户主动说过才记）
+
+不要记：
+- 一次性的情绪或临时安排（「今天有点累」「明天开会」）
+- 用户的敏感信息猜测（不要从语气推断，只记他明确说过的）
+- 你自己的人设信息（那是系统提示词的事，不需要记）
+
+限制：
+- 一句话说清一件事，不超过 60 字，用第三人称陈述（「用户」或他的名字，不要写「你」）。
+- 同一件事不要重复记，已经在「关于用户」里出现过的就跳过。
+- 这个工具不会产生任何对话气泡，用户不会被打断，所以不要为了记而记。
+- 调用之后仍要正常回复用户，不要只调用工具就不说话。
     """.trimIndent()
 
     // ---------------------------------------------------------------- 声明
@@ -91,6 +116,33 @@ object ChatTools {
             FLAT_TYPED -> ANTHROPIC_FLAT
             ANTHROPIC_FLAT -> null
         }
+
+        /**
+         * 降级链的兜底末档：把 [FULL] 挪到最后再试一次。
+         *
+         * ## 为什么需要它
+         *
+         * [next] 链从 `THINKING_AUTO` 起步时（只声明记忆工具的场景，见
+         * [com.mindisle.app.data.repo.ChatRepository.buildRequest]），
+         * 后续所有档位都是 `disableThinking = false`——也就是说整条链里
+         * **没有一档会关闭思考模式**。
+         *
+         * 而 DeepSeek V4 恰恰有一类网关：带着 tools 且开着思考就直接 400。
+         * 此时降级链走完也修不好，只能落到「彻底放弃工具」，
+         * 记忆功能整个失效——比「关掉思考但记忆能用」更差。
+         *
+         * 所以链走完还失败时，用 [FULL]（唯一 `disableThinking = true` 的档）
+         * 再试最后一次。只有到这一步才牺牲思考模式，正常情况下不会走到。
+         *
+         * ## 为什么必须传 [start]
+         *
+         * 从 [FULL] 起步时（生图场景）第一档就已经关思考了，再兜底回 FULL
+         * 等于把整条链重跑一遍——多 6 次无用请求。所以起点是 FULL 时直接返回 null。
+         *
+         * @param start 本次降级链的起始档位，不是当前档位
+         * @return null 表示没有更多可试的档位
+         */
+        fun fallback(start: Format): Format? = if (start == FULL) null else FULL
     }
 
     enum class Shape { OPENAI_NESTED, FLAT_PLAIN, FLAT_TYPED, ANTHROPIC_FLAT }
@@ -115,55 +167,86 @@ object ChatTools {
         else -> Format.FULL
     }
 
-    /** 按指定档位产出 tools 数组 */
-    fun tools(format: Format): JsonArray = when (format.shape) {
-        Shape.OPENAI_NESTED -> openAiNested()
-        Shape.FLAT_PLAIN -> flatPlain()
-        Shape.FLAT_TYPED -> flatTyped()
-        Shape.ANTHROPIC_FLAT -> anthropicFlat()
+    /**
+     * 按指定档位产出 tools 数组。
+     *
+     * 两个工具是独立的开关：生图需要多模态模型（tool_result 带图片），
+     * 记忆只要模型支持 function calling 就行。所以调用方分别传 includeImage /
+     * includeMemory，而不是共用一个「有没有工具」的布尔。
+     */
+    fun tools(
+        format: Format,
+        includeImage: Boolean = true,
+        includeMemory: Boolean = false,
+    ): JsonArray = when (format.shape) {
+        Shape.OPENAI_NESTED -> openAiNested(includeImage, includeMemory)
+        Shape.FLAT_PLAIN -> flatPlain(includeImage, includeMemory)
+        Shape.FLAT_TYPED -> flatTyped(includeImage, includeMemory)
+        Shape.ANTHROPIC_FLAT -> anthropicFlat(includeImage, includeMemory)
     }
 
-    /** 标准 OpenAI：function 包一层 */
-    private fun openAiNested(): JsonArray = buildJsonArray {
-        add(buildJsonObject {
-            put("type", "function")
-            putJsonObject("function") {
-                put("name", TOOL_GENERATE_IMAGE)
-                put("description", DESCRIPTION)
-                put("parameters", parametersSchema())
+    /** 组装一个工具声明；各 shape 只负责外面包的那层壳 */
+    private fun buildTool(
+        shape: Shape,
+        name: String,
+        description: String,
+        schema: JsonObject,
+    ): JsonObject = buildJsonObject {
+        when (shape) {
+            Shape.OPENAI_NESTED -> {
+                put("type", "function")
+                putJsonObject("function") {
+                    put("name", name)
+                    put("description", description)
+                    put("parameters", schema)
+                }
             }
-        })
+            Shape.FLAT_PLAIN -> {
+                put("name", name)
+                put("description", description)
+                put("parameters", schema)
+            }
+            Shape.FLAT_TYPED -> {
+                put("type", "function")
+                put("name", name)
+                put("description", description)
+                put("parameters", schema)
+            }
+            Shape.ANTHROPIC_FLAT -> {
+                put("name", name)
+                put("description", description)
+                put("input_schema", schema)
+            }
+        }
     }
 
-    /** 扁平且不带 type：{name, description, parameters} */
-    private fun flatPlain(): JsonArray = buildJsonArray {
-        add(buildJsonObject {
-            put("name", TOOL_GENERATE_IMAGE)
-            put("description", DESCRIPTION)
-            put("parameters", parametersSchema())
-        })
+    /** 按开关收集要声明的工具，顺序固定：生图在前，记忆在后 */
+    private fun buildAll(
+        shape: Shape,
+        includeImage: Boolean,
+        includeMemory: Boolean,
+    ): JsonArray = buildJsonArray {
+        if (includeImage) {
+            add(buildTool(shape, TOOL_GENERATE_IMAGE, DESCRIPTION, parametersSchema()))
+        }
+        if (includeMemory) {
+            add(buildTool(shape, TOOL_REMEMBER_FACT, REMEMBER_DESCRIPTION, memorySchema()))
+        }
     }
 
-    /** 扁平但带 type：{type, name, description, parameters} */
-    private fun flatTyped(): JsonArray = buildJsonArray {
-        add(buildJsonObject {
-            put("type", "function")
-            put("name", TOOL_GENERATE_IMAGE)
-            put("description", DESCRIPTION)
-            put("parameters", parametersSchema())
-        })
-    }
+    private fun openAiNested(includeImage: Boolean, includeMemory: Boolean): JsonArray =
+        buildAll(Shape.OPENAI_NESTED, includeImage, includeMemory)
 
-    /** Anthropic 原生：input_schema 而不是 parameters */
-    private fun anthropicFlat(): JsonArray = buildJsonArray {
-        add(buildJsonObject {
-            put("name", TOOL_GENERATE_IMAGE)
-            put("description", DESCRIPTION)
-            put("input_schema", parametersSchema())
-        })
-    }
+    private fun flatPlain(includeImage: Boolean, includeMemory: Boolean): JsonArray =
+        buildAll(Shape.FLAT_PLAIN, includeImage, includeMemory)
 
-    /** 参数 schema，各种结构共用 */
+    private fun flatTyped(includeImage: Boolean, includeMemory: Boolean): JsonArray =
+        buildAll(Shape.FLAT_TYPED, includeImage, includeMemory)
+
+    private fun anthropicFlat(includeImage: Boolean, includeMemory: Boolean): JsonArray =
+        buildAll(Shape.ANTHROPIC_FLAT, includeImage, includeMemory)
+
+    /** 生图工具参数 schema */
     private fun parametersSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {
@@ -175,11 +258,37 @@ object ChatTools {
         putJsonArray("required") { add(kotlinx.serialization.json.JsonPrimitive("prompt")) }
     }
 
-    /** 兼容旧调用点 */
-    fun openAiTools(): JsonArray = openAiNested()
+    /** 记忆工具参数 schema：category 用 enum 约束，避免模型编类别 */
+    private fun memorySchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {
+            putJsonObject("category") {
+                put("type", "string")
+                put("description", "记忆类别")
+                putJsonArray("enum") {
+                    add(kotlinx.serialization.json.JsonPrimitive("profile"))
+                    add(kotlinx.serialization.json.JsonPrimitive("recent"))
+                    add(kotlinx.serialization.json.JsonPrimitive("people"))
+                    add(kotlinx.serialization.json.JsonPrimitive("preference"))
+                    add(kotlinx.serialization.json.JsonPrimitive("other"))
+                }
+            }
+            putJsonObject("content") {
+                put("type", "string")
+                put("description", "一句话，不超过 60 字，用第三人称陈述事实")
+            }
+        }
+        putJsonArray("required") {
+            add(kotlinx.serialization.json.JsonPrimitive("category"))
+            add(kotlinx.serialization.json.JsonPrimitive("content"))
+        }
+    }
 
     /** 兼容旧调用点 */
-    fun anthropicTools(): JsonArray = anthropicFlat()
+    fun openAiTools(): JsonArray = openAiNested(true, false)
+
+    /** 兼容旧调用点 */
+    fun anthropicTools(): JsonArray = anthropicFlat(true, false)
 
     /**
      * 判断一条错误是否值得「换个档位重试」。
@@ -219,10 +328,18 @@ object ChatTools {
         val arguments: String,
     ) {
         /** 取出 prompt 字段；解析失败返回 null */
-        fun prompt(): String? = runCatching {
+        fun prompt(): String? = argString("prompt")
+
+        /** 记忆工具的类别；解析失败回落到 other */
+        fun memoryCategory(): String = argString("category").orEmpty()
+
+        /** 记忆工具的内容；解析失败返回 null（调用方据此跳过） */
+        fun memoryContent(): String? = argString("content")
+
+        private fun argString(key: String): String? = runCatching {
             val obj = kotlinx.serialization.json.Json
                 .parseToJsonElement(arguments).jsonObject
-            obj["prompt"]?.jsonPrimitive?.contentOrNull
+            obj[key]?.jsonPrimitive?.contentOrNull
         }.getOrNull()?.takeIf { it.isNotBlank() }
     }
 

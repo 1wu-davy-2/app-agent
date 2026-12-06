@@ -61,6 +61,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mindisle.app.ui.screens.ChatScreen
 import com.mindisle.app.ui.screens.HomeScreen
 import com.mindisle.app.ui.screens.ImportScreen
+import com.mindisle.app.ui.screens.MemoryScreen
 import com.mindisle.app.ui.screens.ProviderEditScreen
 import com.mindisle.app.ui.screens.ProvidersScreen
 import com.mindisle.app.ui.screens.RoleEditScreen
@@ -99,6 +100,8 @@ sealed interface Screen {
     data class RoleEdit(val roleId: String?) : Screen
     data class SkillEdit(val skillId: String?) : Screen
     data object Import : Screen
+    /** 记忆管理页（AI 记住的关于你的事） */
+    data object Memory : Screen
     /** 生图设置页 */
     data class ImageCreate(val prompt: String = "") : Screen
     /** 单张作品查看页 */
@@ -216,6 +219,7 @@ fun RootScreen(vm: AppViewModel) {
                     onOpenChat = { push(Screen.Chat(it)) },
                     onOpenProviders = { push(Screen.Providers) },
                     onOpenImport = { push(Screen.Import) },
+                    onOpenMemory = { push(Screen.Memory) },
                     onEditRole = { push(Screen.RoleEdit(it)) },
                     onEditSkill = { push(Screen.SkillEdit(it)) },
                     onOpenImageCreate = { push(Screen.ImageCreate()) },
@@ -256,6 +260,10 @@ fun RootScreen(vm: AppViewModel) {
                         pop()
                         push(Screen.Chat(cid))
                     },
+                )
+                is Screen.Memory -> MemoryScreen(
+                    vm = vm,
+                    onBack = { pop() },
                 )
                 is Screen.ImageCreate -> {
                     val settings = vm.root.collectAsStateWithLifecycle().value.settings
@@ -348,6 +356,7 @@ private fun TabsScreen(
     onOpenChat: (String) -> Unit,
     onOpenProviders: () -> Unit,
     onOpenImport: () -> Unit,
+    onOpenMemory: () -> Unit,
     onEditRole: (String?) -> Unit,
     onEditSkill: (String?) -> Unit,
     onOpenImageCreate: () -> Unit,
@@ -387,6 +396,7 @@ private fun TabsScreen(
                     onOpenRoles = { onTabChange(Tab.ROLES.ordinal) },
                     onOpenSkills = { onTabChange(Tab.SKILLS.ordinal) },
                     onOpenImport = onOpenImport,
+                    onOpenMemory = onOpenMemory,
                 )
             }
         }

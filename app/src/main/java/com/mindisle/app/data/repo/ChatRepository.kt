@@ -3,6 +3,7 @@ package com.mindisle.app.data.repo
 import android.content.Context
 import com.mindisle.app.data.db.AppDatabase
 import com.mindisle.app.data.db.ConversationEntity
+import com.mindisle.app.data.db.MemoryEntity
 import com.mindisle.app.data.db.MessageEntity
 import com.mindisle.app.data.model.ChatRequest
 import com.mindisle.app.data.model.ChatTurn
@@ -29,6 +30,7 @@ class ChatRepository(
     private val db = AppDatabase.get(context)
     private val convDao = db.conversationDao()
     private val msgDao = db.messageDao()
+    private val memoryDao = db.memoryDao()
 
     val conversations: Flow<List<ConversationEntity>> = convDao.observeAll()
 
@@ -209,12 +211,35 @@ class ChatRepository(
             return Result.failure(IllegalStateException("当前模型未开启图片输入，请到模型参数里勾选「支持图片输入」"))
         }
 
-        val system = buildSystemPrompt(conv, role, skills)
+        val system = buildSystemPrompt(conv, role, skills, root.settings.memoryEnabled)
 
         // 上下文预算裁剪
         val budget = (model.contextWindow * root.settings.historyBudgetRatio).toInt()
             .coerceAtLeast(2000) - model.maxOutputTokens.coerceAtMost(model.contextWindow / 4)
         val turns = trimHistory(history, budget)
+
+        // 只有多模态模型才注入生图工具：tool_result 里带图片，非多模态会 400
+        val imageTool = enableImageTool && model.supportsVision
+        val memoryTool = root.settings.memoryEnabled
+
+        // 按协议选 tools 结构：responses 要扁平，anthropic 要 input_schema，
+        // chat/completions 要嵌套。选错就会报 tools.name is invalid。
+        val baseFormat = com.mindisle.app.data.remote.ChatTools.defaultFormatFor(
+            provider.protocol.ifBlank { Protocol.OPENAI }
+        )
+        // 只声明记忆工具时，从「保留思考模式」那一档起步，而不是 FULL。
+        //
+        // 原因：FULL 会发 `thinking: disabled`，那是为了绕开
+        // 「思考模式 + tool_choice」的 400。但记忆工具不需要 tool_choice 强制调用
+        // （模型自己判断该不该记），而思考模式对陪伴类对话的共情质量影响很大。
+        // 记忆默认开启，若沿用 FULL 等于把所有人的思考模式都关了——这是
+        // 用户完全感知不到、但回复质量实打实下降的退化。
+        // 生图场景保持原样（FULL），不动既有行为。
+        val toolFormat = if (!imageTool && memoryTool &&
+            baseFormat == com.mindisle.app.data.remote.ChatTools.Format.FULL
+        ) {
+            com.mindisle.app.data.remote.ChatTools.Format.THINKING_AUTO
+        } else baseFormat
 
         return Result.success(
             ChatRequest(
@@ -230,24 +255,38 @@ class ChatRepository(
                 maxTokens = model.maxOutputTokens,
                 extraHeaders = provider.extraHeaders,
                 images = images,
-                // 只有多模态模型才注入生图工具：tool_result 里带图片，非多模态会 400
-                enableImageTool = enableImageTool && model.supportsVision,
-                // 按协议选 tools 结构：responses 要扁平，anthropic 要 input_schema，
-                // chat/completions 要嵌套。选错就会报 tools.name is invalid。
-                toolFormat = com.mindisle.app.data.remote.ChatTools.defaultFormatFor(
-                    provider.protocol.ifBlank { Protocol.OPENAI }
-                ),
+                enableImageTool = imageTool,
+                // 记忆工具不依赖图片能力，但用户关掉开关时就不声明
+                enableMemoryTool = memoryTool,
+                toolFormat = toolFormat,
             )
         )
     }
 
-    private fun buildSystemPrompt(
+    /**
+     * 组装系统提示词。
+     *
+     * 顺序：角色提示词 → 「关于用户」记忆 → 能力模块 → 当前时间。
+     * 记忆放在角色之后、技能之前：模型读提示词是「先知道自己是谁，
+     * 再知道对面是谁，最后知道有哪些额外能力」，符合叙事顺序；
+     * 而技能通常很长，把记忆夹在最后容易被长文本稀释。
+     */
+    private suspend fun buildSystemPrompt(
         conv: ConversationEntity,
         role: Role?,
-        skills: List<Skill>
+        skills: List<Skill>,
+        memoryEnabled: Boolean,
     ): String = buildString {
         val base = conv.systemPrompt.ifBlank { role?.systemPrompt.orEmpty() }
         if (base.isNotBlank()) appendLine(base.trim())
+
+        val memoryBlock = buildMemoryBlock(memoryEnabled)
+        if (memoryBlock.isNotBlank()) {
+            appendLine()
+            appendLine("---")
+            appendLine(memoryBlock)
+        }
+
         val active = skills.filter { it.enabled && it.id in conv.skillIdsCsv.split(",").filter { s -> s.isNotBlank() } }
         if (active.isNotEmpty()) {
             appendLine()
@@ -264,6 +303,60 @@ class ChatRepository(
         appendLine()
         appendLine("---")
         appendLine("当前时间：${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm EEEE", java.util.Locale.CHINA).format(java.util.Date())}")
+    }
+
+    /**
+     * 生成「关于用户」段落。空记忆时返回空串，调用方据此整段跳过
+     * （不留空标题——模型看到「# 关于用户」下面什么都没有，会倾向于
+     * 自己编一段用户画像出来）。
+     *
+     * 取舍：
+     * - 最多 40 条。再多收益很低：记忆越长，模型越容易抓错重点，
+     *   而且每条都是 token 成本（用户自费）。40 条足够覆盖「近况 + 家人 +
+     *   主要偏好 + 基本情况」。
+     * - 总字数 2000 封顶。40 条 × 60 字 ≈ 2400 字，所以正常情况不会触发；
+     *   这是给「用户手动粘贴了一段长文」这种情况兜底的，防止长记忆把
+     *   上下文挤爆、导致真正的对话历史被裁掉。
+     * - 超出 40 条时按类别优先级取舍（近况 > 重要的人 > 偏好 > 基本画像 > 其他），
+     *   同类别内按 updatedAt 倒序。近况排最前是因为它最能让用户产生
+     *   「她真的记得我」的感觉。
+     */
+    private suspend fun buildMemoryBlock(memoryEnabled: Boolean): String {
+        if (!memoryEnabled) return ""
+        val rows = memoryDao.enabledOnce()
+        if (rows.isEmpty()) return ""
+
+        // 先按类别优先级、再按更新时间排序，取前 40 条
+        val picked = rows
+            .sortedWith(
+                compareBy({ MemoryEntity.priority(it.category) }, { -it.updatedAt })
+            )
+            .take(MAX_MEMORY_ITEMS)
+            // 展示时仍按时间倒序，用户读起来像一条时间线
+            .sortedByDescending { it.updatedAt }
+
+        val fmt = java.text.SimpleDateFormat("M月d日", java.util.Locale.CHINA)
+        val sb = StringBuilder()
+        val header = "# 关于用户\n以下是你记得的、关于这个用户的长期信息。自然地运用，不要生硬复述，也不要让用户觉得被监视。\n"
+        sb.append(header)
+        // 标题与说明也计入总量，否则「上限 2000 字」会随标题变化而失真
+        var chars = header.length
+        for (m in picked) {
+            val line = "- [${MemoryEntity.labelOf(m.category)}] ${m.content}（记录于${fmt.format(java.util.Date(m.updatedAt))}）"
+            // 单条就超限时直接停，不再硬塞半句
+            if (chars + line.length > MAX_MEMORY_CHARS) break
+            sb.appendLine(line)
+            chars += line.length
+        }
+        return if (sb.length == header.length) "" else sb.toString().trimEnd()
+    }
+
+    companion object {
+        /** 最多注入的记忆条数。超过后按类别优先级取舍，见 [buildMemoryBlock] */
+        const val MAX_MEMORY_ITEMS = 40
+
+        /** 记忆段落总字符上限，防止长记忆挤爆上下文 */
+        const val MAX_MEMORY_CHARS = 2000
     }
 
     /** 从最新往回累加，超出预算则丢弃更早的消息（保留首条 system 语义已在 system 中） */

@@ -193,6 +193,14 @@ data class AppSettings(
      * 之后不再自动弹出（设置页仍可重新播放）。
      */
     val onboardingDone: Boolean = false,
+
+    /**
+     * 允许模型自动记住关于你的事。
+     *
+     * 关掉后：不往系统提示词里注入记忆，也不再声明 remember_fact 工具。
+     * 已存的记忆不会被删，只是暂时不生效——用户可能只是暂时不想被「盯着」。
+     */
+    val memoryEnabled: Boolean = true,
 )
 
 @Serializable
@@ -272,10 +280,23 @@ data class ChatRequest(
     val images: List<ImagePart> = emptyList(),
     /** 是否注入生图工具声明；模型不支持 tool calling 或多模态时置 false */
     val enableImageTool: Boolean = false,
+    /**
+     * 是否注入「记住关于用户的事」工具声明。
+     *
+     * 与 [enableImageTool] 分开，因为门槛不同：生图要模型支持图片输入，
+     * 记忆只要支持 function calling。用户关掉记忆开关时这里为 false。
+     */
+    val enableMemoryTool: Boolean = false,
     /** 工具声明的档位，网关不认时逐级降级重试 */
     val toolFormat: com.mindisle.app.data.remote.ChatTools.Format =
         com.mindisle.app.data.remote.ChatTools.Format.FULL,
-)
+) {
+    /**
+     * 只要声明了任意工具，就触发 DeepSeek 的两条硬性要求：
+     * 关思考模式、回传 reasoning_content。传了 tools 却不做这两件事会 400。
+     */
+    val anyToolEnabled: Boolean get() = enableImageTool || enableMemoryTool
+}
 
 sealed interface StreamEvent {
     data class Delta(val text: String) : StreamEvent

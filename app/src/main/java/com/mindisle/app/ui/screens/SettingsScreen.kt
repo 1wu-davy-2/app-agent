@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.DarkMode
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -79,10 +81,12 @@ fun SettingsScreen(
     onOpenRoles: () -> Unit,
     onOpenSkills: () -> Unit,
     onOpenImport: () -> Unit,
+    onOpenMemory: () -> Unit,
 ) {
     val ext = LocalExtendedColors.current
     val root by vm.root.collectAsStateWithLifecycle()
     val checkingUpdate by vm.checkingUpdate.collectAsStateWithLifecycle()
+    val memories by vm.memories.collectAsStateWithLifecycle()
     val s = root.settings
     var showVoicePicker by remember { mutableStateOf(false) }
     val previewingVoiceId by vm.previewingVoiceId.collectAsStateWithLifecycle()
@@ -168,6 +172,37 @@ fun SettingsScreen(
                             subtitle = "ChatGPT 导出文件 / JSON / Markdown",
                             icon = Icons.Rounded.Download,
                             onClick = onOpenImport,
+                            trailing = { Chevron() },
+                        )
+                        HairlineDivider(indent = 61)
+                        // 记忆开关放这里而不是「关于」：它是对话能力的开关，
+                        // 用户找它的时候心理上就在「角色 / 技能」这一类
+                        SettingRow(
+                            title = "记住关于我的事",
+                            subtitle = if (s.memoryEnabled) {
+                                val on = memories.count { it.enabled }
+                                "已记 $on 条 · AI 会在合适时机自动记下，可随时查看修改"
+                            } else {
+                                "已关闭，AI 不会记住任何新东西，也不会用到已有记忆"
+                            },
+                            icon = Icons.Rounded.Psychology,
+                            trailing = {
+                                Switch(
+                                    checked = s.memoryEnabled,
+                                    onCheckedChange = { v ->
+                                        vm.updateSettings { it.copy(memoryEnabled = v) }
+                                    },
+                                    colors = switchColors(),
+                                )
+                            },
+                        )
+                        HairlineDivider(indent = 61)
+                        SettingRow(
+                            title = "查看记忆",
+                            subtitle = if (memories.isEmpty()) "还没有记忆"
+                            else "${memories.size} 条记录，可编辑或删除",
+                            icon = Icons.AutoMirrored.Rounded.MenuBook,
+                            onClick = onOpenMemory,
                             trailing = { Chevron() },
                         )
                     }

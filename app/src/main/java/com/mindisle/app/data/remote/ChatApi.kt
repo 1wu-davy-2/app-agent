@@ -413,12 +413,12 @@ class ChatApi(
         put("top_p", req.topP)
         put("max_tokens", req.maxTokens)
         // stream_options 在部分网关与 tools 冲突，按档位决定是否发送
-        if (!req.enableImageTool || fmt.sendStreamOptions) {
+        if (!req.anyToolEnabled || fmt.sendStreamOptions) {
             putJsonObject("stream_options") { put("include_usage", true) }
         }
-        // 注入工具声明（生图）：按请求里指定的档位
-        if (req.enableImageTool) {
-            put("tools", ChatTools.tools(fmt))
+        // 注入工具声明：生图 + 记忆，两者独立开关
+        if (req.anyToolEnabled) {
+            put("tools", ChatTools.tools(fmt, req.enableImageTool, req.enableMemoryTool))
             // tool_choice 很多网关「接受 tools 但拒绝 tool_choice」，按档位决定
             if (fmt.sendToolChoice) put("tool_choice", "auto")
             // DeepSeek V4 默认开思考模式，思考模式下 tool_choice 会 400，
@@ -443,7 +443,7 @@ class ChatApi(
                     else put("content", t.content)
                     // 带 tools 时必须回传 reasoning_content，否则 DeepSeek 返回 400。
                     // 不带 tools 时传了会被忽略，所以只在启用工具时发送。
-                    if (req.enableImageTool && t.role == "assistant" &&
+                    if (req.anyToolEnabled && t.role == "assistant" &&
                         t.reasoningContent.isNotBlank()
                     ) {
                         put("reasoning_content", t.reasoningContent)
@@ -466,7 +466,7 @@ class ChatApi(
                     put("role", roleOf(t))
                     if (i == lastUser) put("content", responsesVisionContent(t.content, req.images))
                     else put("content", t.content)
-                    if (req.enableImageTool && t.role == "assistant" &&
+                    if (req.anyToolEnabled && t.role == "assistant" &&
                         t.reasoningContent.isNotBlank()
                     ) {
                         put("reasoning_content", t.reasoningContent)
@@ -478,8 +478,8 @@ class ChatApi(
         put("max_output_tokens", req.maxTokens)
         put("temperature", req.temperature)
         put("top_p", req.topP)
-        if (req.enableImageTool) {
-            put("tools", ChatTools.tools(req.toolFormat))
+        if (req.anyToolEnabled) {
+            put("tools", ChatTools.tools(req.toolFormat, req.enableImageTool, req.enableMemoryTool))
             if (req.toolFormat.sendToolChoice) put("tool_choice", "auto")
         }
     }.toString()
@@ -491,8 +491,8 @@ class ChatApi(
         put("temperature", req.temperature)
         put("top_p", req.topP)
         if (req.system.isNotBlank()) put("system", req.system)
-        if (req.enableImageTool) {
-            put("tools", ChatTools.tools(req.toolFormat))
+        if (req.anyToolEnabled) {
+            put("tools", ChatTools.tools(req.toolFormat, req.enableImageTool, req.enableMemoryTool))
             if (req.toolFormat.sendToolChoice) {
                 putJsonObject("tool_choice") { put("type", "auto") }
             }
@@ -507,7 +507,7 @@ class ChatApi(
                     put("role", roleOf(t))
                     if (i == lastUser) {
                         put("content", anthropicVisionContent(t.content, req.images))
-                    } else if (req.enableImageTool && t.role == "assistant" &&
+                    } else if (req.anyToolEnabled && t.role == "assistant" &&
                         t.reasoningContent.isNotBlank()
                     ) {
                         // Anthropic 的思维链是 content 数组里的 thinking 块，

@@ -38,6 +38,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val imageDb = com.mindisle.app.data.db.AppDatabase.get(app)
     val imageRepo = com.mindisle.app.data.repo.ImageRepository(app, imageDb, store, secrets)
 
+    /** 长期记忆仓库：跨会话的用户画像，设置页可查看/编辑/删除 */
+    val memoryRepo = com.mindisle.app.data.repo.MemoryRepository(app)
+
     /**
      * 聊天备份到 OSS 的编排器。
      * 独立于页面生命周期，失败静默，只在设置页显示一个状态圆点。
@@ -134,6 +137,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, StoreRoot())
 
     val conversations = repo.conversations
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** 全部记忆（新→旧），设置页的列表数据源 */
+    val memories = memoryRepo.all
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val _toast = MutableStateFlow<String?>(null)
@@ -242,6 +249,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun showError(msg: String) { _errorToast.value = msg }
     fun clearError() { _errorToast.value = null }
+
+    // ---------------------------------------------------------------- 记忆
+
+    /** 手动添加一条记忆（设置页）。auto = false，界面上标「手动」 */
+    fun addMemory(category: String, content: String) = viewModelScope.launch {
+        if (content.isBlank()) return@launch
+        val added = memoryRepo.addManual(category, content)
+        // 命中已有记录时不提示「已添加」，避免用户以为存了两条
+        showToast(if (added) "已记住" else "这条已经记过了")
+    }
+
+    fun toggleMemory(id: String, enabled: Boolean) = viewModelScope.launch {
+        memoryRepo.setEnabled(id, enabled)
+    }
+
+    fun updateMemory(id: String, content: String) = viewModelScope.launch {
+        memoryRepo.updateContent(id, content)
+        showToast("已保存")
+    }
+
+    fun deleteMemory(id: String) = viewModelScope.launch {
+        memoryRepo.delete(id)
+        showToast("已删除")
+    }
 
     // ---------------------------------------------------------------- 打赏提醒
 

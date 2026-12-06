@@ -146,6 +146,8 @@ fun ChatScreen(
             // 是否真正注入工具由 buildRequest 按 supportsVision 再判一次，
             // 这里只表示「App 具备生图能力」
             imageToolAvailable = true,
+            // 记忆写入用同一个仓库：会话级 VM 拿不到 AppViewModel，必须显式传入
+            memoryRepo = vm.memoryRepo,
             backup = vm.backup,
         )
     }
