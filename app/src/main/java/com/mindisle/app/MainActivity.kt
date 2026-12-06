@@ -60,11 +60,17 @@ class MainActivity : ComponentActivity() {
 
             // 每次回到前台触发一次备份扫描同步（内部 30 分钟节流）。
             // 让「进软件就自动同步」成为确定行为，不依赖用户点「立即备份」。
+            //
+            // 同时给提醒功能做两件事：
+            // 1. markForeground：记录「人刚来过」，闹钟到点时据此跳过打扰
+            // 2. ensureScheduled：闹钟自愈（厂商省电策略可能清掉闹钟）
             val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
             androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
                 val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                     if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                         vm.scanBackupOnForeground()
+                        com.mindisle.app.reminder.ReminderRuntime.markForeground(this@MainActivity)
+                        vm.refreshReminderSchedule()
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)

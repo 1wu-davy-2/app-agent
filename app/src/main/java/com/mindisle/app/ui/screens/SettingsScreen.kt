@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.RecordVoiceOver
@@ -82,6 +83,7 @@ fun SettingsScreen(
     onOpenSkills: () -> Unit,
     onOpenImport: () -> Unit,
     onOpenMemory: () -> Unit,
+    onOpenReminder: () -> Unit,
 ) {
     val ext = LocalExtendedColors.current
     val root by vm.root.collectAsStateWithLifecycle()
@@ -364,6 +366,19 @@ fun SettingsScreen(
             }
 
             item {
+                SectionLabel("每日提醒")
+                SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
+                    SettingRow(
+                        title = "提醒时间",
+                        subtitle = reminderSummary(s),
+                        icon = Icons.Rounded.NotificationsNone,
+                        onClick = onOpenReminder,
+                        trailing = { Chevron() },
+                    )
+                }
+            }
+
+            item {
                 SectionLabel("行为")
                 SurfaceCard(Modifier.padding(horizontal = 16.dp)) {
                     Column {
@@ -476,6 +491,18 @@ fun SettingsScreen(
             }
         }
     }
+}
+
+/** 设置页「提醒时间」那一行的副标题 */
+private fun reminderSummary(s: com.mindisle.app.data.model.AppSettings): String {
+    if (!s.reminderEnabled) return "已关闭"
+    if (s.reminderQuieted) return "已自动降频，只留晚上一条"
+    val parts = buildList {
+        if (s.reminderMorningEnabled) add("早 ${formatMinute(s.reminderMorningMinute)}")
+        if (s.reminderNoonEnabled) add("中 ${formatMinute(s.reminderNoonMinute)}")
+        if (s.reminderEveningEnabled) add("晚 ${formatMinute(s.reminderEveningMinute)}")
+    }
+    return if (parts.isEmpty()) "三个时段都关着" else parts.joinToString(" · ")
 }
 
 @Composable

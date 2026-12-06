@@ -188,6 +188,34 @@ fun HomeScreen(
             ProviderHintCard(onClick = onOpenSettings)
         }
 
+        // 降频提示：连续忽略后自动减少提醒，但必须在 App 内告知并给恢复入口。
+        // 绝不用通知去通知用户「通知太多」——那本身就是骚扰。
+        if (root.settings.reminderQuieted) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.07f))
+                    .clickable { vm.restoreReminderFromQuiet() }
+                    .padding(horizontal = 13.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "提醒好像有点多，我先只留晚上那条。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.muted,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "恢复",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+
         Box(Modifier.weight(1f)) {
             if (filtered.isEmpty()) {
                 EmptyState(

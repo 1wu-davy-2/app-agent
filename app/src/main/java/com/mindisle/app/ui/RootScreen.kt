@@ -102,6 +102,8 @@ sealed interface Screen {
     data object Import : Screen
     /** 记忆管理页（AI 记住的关于你的事） */
     data object Memory : Screen
+    /** 每日提醒设置页 */
+    data object Reminder : Screen
     /** 生图设置页 */
     data class ImageCreate(val prompt: String = "") : Screen
     /** 单张作品查看页 */
@@ -220,6 +222,7 @@ fun RootScreen(vm: AppViewModel) {
                     onOpenProviders = { push(Screen.Providers) },
                     onOpenImport = { push(Screen.Import) },
                     onOpenMemory = { push(Screen.Memory) },
+                    onOpenReminder = { push(Screen.Reminder) },
                     onEditRole = { push(Screen.RoleEdit(it)) },
                     onEditSkill = { push(Screen.SkillEdit(it)) },
                     onOpenImageCreate = { push(Screen.ImageCreate()) },
@@ -265,6 +268,10 @@ fun RootScreen(vm: AppViewModel) {
                     },
                 )
                 is Screen.Memory -> MemoryScreen(
+                    vm = vm,
+                    onBack = { pop() },
+                )
+                is Screen.Reminder -> com.mindisle.app.ui.screens.ReminderSettingsScreen(
                     vm = vm,
                     onBack = { pop() },
                 )
@@ -360,6 +367,7 @@ private fun TabsScreen(
     onOpenProviders: () -> Unit,
     onOpenImport: () -> Unit,
     onOpenMemory: () -> Unit,
+    onOpenReminder: () -> Unit,
     onEditRole: (String?) -> Unit,
     onEditSkill: (String?) -> Unit,
     onOpenImageCreate: () -> Unit,
@@ -400,6 +408,7 @@ private fun TabsScreen(
                     onOpenSkills = { onTabChange(Tab.SKILLS.ordinal) },
                     onOpenImport = onOpenImport,
                     onOpenMemory = onOpenMemory,
+                    onOpenReminder = onOpenReminder,
                 )
             }
         }

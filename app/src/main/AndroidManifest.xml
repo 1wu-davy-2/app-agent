@@ -4,6 +4,26 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- 每日提醒 -->
+    <!-- Android 13+ 运行时权限：发通知的前提 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!--
+        Android 12/12L：走用户可撤销的「特殊应用权限」。
+        maxSdkVersion=32 是为了和下面的 USE_EXACT_ALARM 分工，
+        两个都声明在 33+ 上会触发重复声明告警。
+    -->
+    <uses-permission
+        android:name="android.permission.SCHEDULE_EXACT_ALARM"
+        android:maxSdkVersion="32" />
+    <!--
+        Android 13+：安装即授予，不需要任何用户操作。
+        注意这项在 Google Play 上仅限闹钟/日历/计时类应用，滥用会下架；
+        但本项目通过 GitHub Actions 出 APK 自己分发，不上架 Play，所以可用。
+    -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <!-- 重启后重建闹钟。普通权限，安装即授予 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <application
         android:name=".MindIsleApp"
         android:allowBackup="false"
@@ -25,6 +45,34 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+            闹钟触发入口。exported=false：只有我们自己排的 PendingIntent 能唤起它，
+            外部应用无法伪造一个「提醒」。
+        -->
+        <receiver
+            android:name=".reminder.ReminderReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.mindisle.app.action.REMIND" />
+                <action android:name="com.mindisle.app.action.REMIND_DISMISSED" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+            系统广播接收器。exported=true 是安全的——这些 action 只有系统能发出，
+            普通应用无法伪造 BOOT_COMPLETED 来唤起我们。
+        -->
+        <receiver
+            android:name=".reminder.ReminderSystemReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

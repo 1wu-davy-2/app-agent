@@ -201,6 +201,53 @@ data class AppSettings(
      * 已存的记忆不会被删，只是暂时不生效——用户可能只是暂时不想被「盯着」。
      */
     val memoryEnabled: Boolean = true,
+
+    // ---------------------------------------------------------------- 每日提醒
+    //
+    // 所有字段都必须有默认值：StoreRoot 是整份 JSON 落盘的，
+    // 老版本存下的 JSON 里没有这些 key，靠默认值补齐（同 rewardDateKey 的做法），
+    // 所以这次加字段不需要任何数据迁移。
+
+    /**
+     * 每日提醒总开关。
+     *
+     * 默认 false 而不是 true：Android 13+ 没授通知权限时打开等于
+     * 「开关是开的但永远收不到」——这是最容易让用户以为坏了的状态。
+     * 让他主动打开，打开时顺带走一遍权限申请。
+     */
+    val reminderEnabled: Boolean = false,
+
+    val reminderMorningEnabled: Boolean = true,
+    /**
+     * 早上提醒时刻，存「当天第几分钟」(0..1439)。
+     * 存 Int 不存 "08:30"：不用解析、比较大小直接比、跨时区不歧义。
+     */
+    val reminderMorningMinute: Int = 8 * 60 + 30,
+
+    val reminderNoonEnabled: Boolean = true,
+    /** 中午提醒时刻，默认 12:40 */
+    val reminderNoonMinute: Int = 12 * 60 + 40,
+
+    val reminderEveningEnabled: Boolean = true,
+    /** 晚上提醒时刻，默认 21:30 */
+    val reminderEveningMinute: Int = 21 * 60 + 30,
+
+    /**
+     * 当天已发时段的掩码：bit0 早 / bit1 中 / bit2 晚。
+     * 用掩码而不是三个 Boolean：一次落盘、不会出现「早发了但晚没重置」的半状态。
+     */
+    val reminderSentMask: Int = 0,
+    /** 掩码对应的日期 yyyyMMdd，跨天清零（同 rewardDateKey 的思路） */
+    val reminderDateKey: Int = 0,
+
+    /** 连续被忽略的次数。达到阈值自动降频，避免从「关怀」变成「骚扰」 */
+    val reminderIgnoreStreak: Int = 0,
+    /** 最近一次成功发出通知的时间戳，用来判断「上一条是不是被忽略了」 */
+    val reminderLastSentAt: Long = 0L,
+    /** 上次用过的那条文案下标，下次避开它，避免连着两天同一句 */
+    val reminderLastCopyIndex: Int = -1,
+    /** 用户被自动降频后置 true：只保留晚上一条，直到他重新打开 */
+    val reminderQuieted: Boolean = false,
 )
 
 @Serializable

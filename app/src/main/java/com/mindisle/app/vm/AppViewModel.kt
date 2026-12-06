@@ -20,6 +20,10 @@ import com.mindisle.app.data.prefs.StoreRepo
 import com.mindisle.app.data.remote.ChatApi
 import com.mindisle.app.data.repo.ChatRepository
 import com.mindisle.app.data.secure.SecretBox
+import com.mindisle.app.reminder.ReminderCopy
+import com.mindisle.app.reminder.ReminderNotifier
+import com.mindisle.app.reminder.ReminderScheduler
+import com.mindisle.app.reminder.ReminderSlot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -361,6 +365,104 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             store.saveSettings(transform(cur.settings))
         }
     }
+
+    // ---------------------------------------------------------------- 每日提醒
+
+    /**
+     * 开关每日提醒，并在设置**落盘之后**重排闹钟。
+     *
+     * 与 [setBackupEnabled] 同一个道理：不能写成
+     * `updateSettings{...}; scheduleNext(...)`——updateSettings 是异步的，
+     * 重排会读到还没更新的旧配置，结果「开关打开了但闹钟没排上」且不报错。
+     */
+    fun setReminderEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            val cur = store.snapshot().settings
+            store.saveSettings(cur.copy(reminderEnabled = enabled))
+            val latest = store.snapshot().settings
+            if (enabled) {
+                ReminderScheduler.ensureScheduled(getApplication(), latest)
+            } else {
+                ReminderScheduler.cancel(getApplication())
+                ReminderNotifier.cancel(getApplication())
+            }
+        }
+    }
+
+    /** 改某个时段的开关或时刻，落盘后重排 */
+    fun setReminderSlot(slot: ReminderSlot, enabled: Boolean, minute: Int? = null) {
+        viewModelScope.launch {
+            val cur = store.snapshot().settings
+            val m = (minute ?: 0).coerceIn(0, 24 * 60 - 1)
+            val next = when (slot) {
+                ReminderSlot.MORNING -> cur.copy(
+                    reminderMorningEnabled = enabled,
+                    reminderMorningMinute = if (minute != null) m else cur.reminderMorningMinute,
+                )
+                ReminderSlot.NOON -> cur.copy(
+                    reminderNoonEnabled = enabled,
+                    reminderNoonMinute = if (minute != null) m else cur.reminderNoonMinute,
+                )
+                ReminderSlot.EVENING -> cur.copy(
+                    reminderEveningEnabled = enabled,
+                    reminderEveningMinute = if (minute != null) m else cur.reminderEveningMinute,
+                )
+            }
+            store.saveSettings(next)
+            ReminderScheduler.scheduleNext(getApplication(), store.snapshot().settings)
+        }
+    }
+
+    /**
+     * 回前台时重排闹钟（自愈）。
+     *
+     * 不做节流：排一个闹钟是毫秒级操作，而且用户可能刚在系统设置里
+     * 改过权限或时间，每次回前台重排一遍是最省心的正确性保障。
+     */
+    fun refreshReminderSchedule() {
+        viewModelScope.launch {
+            runCatching {
+                val s = store.snapshot().settings
+                ReminderScheduler.ensureScheduled(getApplication(), s)
+            }
+        }
+    }
+
+    /** 用户被自动降频后点「恢复」，清掉降频标记并重排 */
+    fun restoreReminderFromQuiet() {
+        viewModelScope.launch {
+            val cur = store.snapshot().settings
+            store.saveSettings(cur.copy(reminderQuieted = false, reminderIgnoreStreak = 0))
+            ReminderScheduler.scheduleNext(getApplication(), store.snapshot().settings)
+            showToast("提醒已恢复")
+        }
+    }
+
+    /**
+     * 立即发一条测试提醒。
+     *
+     * 真机验证几乎只能靠这个按钮：等一个真实的早上 8:30 太慢，
+     * 而闹钟在模拟器上又测不出厂商省电策略的真实表现。
+     */
+    fun sendTestReminder(slot: ReminderSlot = ReminderSlot.MORNING) {
+        val (text, _) = ReminderCopy.pick(slot, -1)
+        val ok = ReminderNotifier.notify(getApplication(), slot, text)
+        showToast(
+            if (ok) "已发送。没看到的话检查系统通知权限"
+            else "没有通知权限，请先在系统设置里允许通知"
+        )
+    }
+
+    /**
+     * 下一个待触发时刻，给设置页展示「下次提醒：明天 08:30」。
+     *
+     * 不用 `store.snapshot()`（那是 suspend 的，UI 层调不了），
+     * 直接读已经在内存里的 `root` StateFlow——设置页本来就是靠它渲染的，
+     * 两者天然一致，也不会多一次磁盘 IO。
+     */
+    fun nextReminderAt(): Long? = runCatching {
+        ReminderScheduler.nextTrigger(root.value.settings)?.atMillis
+    }.getOrNull()
 
     /**
      * 开关备份，并在设置**落盘之后**触发同步。

@@ -145,8 +145,8 @@ android {
         applicationId = "com.mindisle.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.2.0"
+        versionCode = 19
+        versionName = "1.3.0"
         vectorDrawables { useSupportLibrary = true }
 
         // 构建号：用于 App 内「检查更新」比较版本。
